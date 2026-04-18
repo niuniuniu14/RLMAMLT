@@ -20,8 +20,7 @@ class Actor(nn.Module):
     def forward(self, state):
         a = F.relu(self.l1(state))
         a = F.relu(self.l2(a))
-        a = torch.sigmoid(self.l3(a)) * self.max_action
-        return a
+        return F.softmax(self.l3(a), dim=-1)
 
 # Critic网络，输入状态和动作，输出Q值
 class Critic(nn.Module):
@@ -192,51 +191,59 @@ class DDPG:
         tau=0.005,
         policy_noise=0.2,
         noise_clip=0.5,
-        policy_freq=2
+        policy_freq=2,
+        floor_ratio=0.01
     ):
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        
+
         self.actor = Actor(state_dim, action_dim, max_action).to(self.device)
         self.actor_target = copy.deepcopy(self.actor)
         self.actor_optimizer = torch.optim.Adam(self.actor.parameters(), lr=3e-4)
-        
+
         self.critic = Critic(state_dim, action_dim).to(self.device)
         self.critic_target = copy.deepcopy(self.critic)
         self.critic_optimizer = torch.optim.Adam(self.critic.parameters(), lr=3e-4)
-        
+
         self.max_action = max_action
         self.discount = discount
         self.tau = tau
         self.policy_noise = policy_noise
         self.noise_clip = noise_clip
         self.policy_freq = policy_freq
-        
+        self.floor_ratio = floor_ratio
+
         self.total_it = 0
-        
+
         self.state_dim = state_dim
         self.action_dim = action_dim
-        
+
         # 创建经验回放缓冲区
         self.replay_buffer = ReplayBuffer(state_dim, action_dim)
 
     def select_action(self, state, add_noise=True, noise_scale=1.0):
         state = torch.FloatTensor(state.reshape(1, -1)).to(self.device)
-        logits = self.actor(state).cpu().data.numpy().flatten()
-        
+        action = self.actor(state).cpu().data.numpy().flatten()
+
         if add_noise:
-            # 探索噪声采用衰减策略：前期探索，后期收敛
-            sigma = max(0.01, self.max_action * 0.08 * np.exp(-self.total_it / 7000.0))
-            sigma *= max(0.0, float(noise_scale))
-            noise = np.random.normal(0, sigma, size=self.action_dim)
-            logits = logits + noise
+            ns = max(0.0, float(noise_scale))
+            # Dirichlet 探索噪声：alpha 越小分布越稀疏，eps 越大噪声占比越高
+            alpha = max(0.03, 0.3 / max(1.0, ns))
+            eps_base = min(0.90, 0.10 * ns)
+            decay = 0.1 + 0.9 * np.exp(-self.total_it / 5000.0)
+            eps = max(0.03, eps_base * decay)
+            # boost 模式下保证最低 15% 探索，防止后期 stage 切换时探索不足
+            if ns > 1.0:
+                eps = max(0.15, eps)
 
-        # softmax 将actor输出映射为概率分配动作
-        scaled = logits
-        scaled = scaled - np.max(scaled)  # 数值稳定
-        exp_scaled = np.exp(scaled)
-        prob = exp_scaled / np.sum(exp_scaled)
+            dirichlet_noise = np.random.dirichlet([alpha] * self.action_dim)
+            action = (1.0 - eps) * action + eps * dirichlet_noise
 
-        return prob
+        # 最低分配保底：每棵树至少获得 floor_ratio 的分配
+        n = self.action_dim
+        floor = self.floor_ratio
+        action = floor + (1.0 - floor * n) * action
+
+        return action
     
     def train(self, batch_size=16, recent_ratio=0.0, recent_window=0, active_phase_id=None):
         self.total_it += 1
@@ -259,15 +266,20 @@ class DDPG:
         
         # 计算目标Q值
         with torch.no_grad():
-            # 选择下一个动作并添加目标策略平滑噪声
+            # TD3 目标策略平滑：对 target actor 输出的概率加噪后重归一化
             noise = (
                 torch.randn_like(action) * self.policy_noise
             ).clamp(-self.noise_clip, self.noise_clip)
-            
-            # 训练时也使用与推理一致的softmax动作语义，避免“训练动作空间”和“执行动作空间”不一致
-            next_logits = (self.actor_target(next_state) + noise).clamp(0, self.max_action)
-            next_action = torch.softmax(next_logits, dim=1)
-            
+
+            next_action = self.actor_target(next_state)  # 已是 softmax 概率
+            next_action = next_action + noise
+            next_action = next_action.clamp(min=1e-6)
+            next_action = next_action / next_action.sum(dim=1, keepdim=True)
+            # 最低分配保底
+            floor = self.floor_ratio
+            n = self.action_dim
+            next_action = floor + (1.0 - floor * n) * next_action
+
             # 计算目标Q值
             target_Q1, target_Q2 = self.critic_target(next_state, next_action)
             target_Q = torch.min(target_Q1, target_Q2)
@@ -286,9 +298,9 @@ class DDPG:
         
         # 延迟策略更新
         if self.total_it % self.policy_freq == 0:
-            # 计算Actor损失
-            actor_logits = self.actor(state).clamp(0, self.max_action)
-            actor_action = torch.softmax(actor_logits, dim=1)
+            # 计算Actor损失：Actor 直接输出 softmax 概率，加 floor 保底后送入 Critic
+            actor_action = self.actor(state)
+            actor_action = self.floor_ratio + (1.0 - self.floor_ratio * self.action_dim) * actor_action
             actor_loss = -self.critic.Q1(state, actor_action).mean()
             
             # 优化Actor

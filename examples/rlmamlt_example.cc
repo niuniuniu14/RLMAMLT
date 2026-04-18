@@ -1,5 +1,6 @@
 #include <iostream>
 #include <string>
+#include <deque>
 #include <thread>
 #include <chrono>
 #include <fstream>
@@ -207,7 +208,7 @@ int main(int argc, char** argv) {
   
   // 限制keys_per_cf的内存增长：每个CF最多保留10000个key（FIFO策略）
   // 这样可以避免在40亿操作数时内存无限增长
-  //static constexpr size_t MAX_KEYS_PER_CF = 10000;
+  static constexpr size_t MAX_KEYS_PER_CF = 100000;
   
   auto start_time = std::chrono::high_resolution_clock::now();
   
@@ -226,7 +227,7 @@ int main(int argc, char** argv) {
   };
   
   // 用于记录每个CF的key
-  std::vector<std::vector<std::string>> keys_per_cf(num_trees);
+  std::vector<std::deque<std::string>> keys_per_cf(num_trees);
   
   // 工作负载变化检测相关变量
   struct WorkloadState {
@@ -482,9 +483,9 @@ int main(int argc, char** argv) {
         keys_per_cf[cf_idx].push_back(key);
         
         // FIFO策略：限制每个CF最多保留MAX_KEYS_PER_CF个key，避免内存无限增长
-//        if (keys_per_cf[cf_idx].size() > MAX_KEYS_PER_CF) {
-//          keys_per_cf[cf_idx].erase(keys_per_cf[cf_idx].begin());
-//        }
+        if (keys_per_cf[cf_idx].size() > MAX_KEYS_PER_CF) {
+          keys_per_cf[cf_idx].pop_front();
+        }
         
         // 生成value
         std::string value(100, 'v');

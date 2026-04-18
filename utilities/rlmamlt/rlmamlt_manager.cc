@@ -1,336 +1,1119 @@
-import numpy as np
-import torch
-import torch.nn as nn
-import torch.nn.functional as F
-import torch.optim as optim
-import os
-import copy
+#include "rocksdb/rlmamlt.h"
 
-# Actor网络，输入状态，输出动作
-class Actor(nn.Module):
-    def __init__(self, state_dim, action_dim, max_action):
-        super(Actor, self).__init__()
-        
-        self.l1 = nn.Linear(state_dim, 256)
-        self.l2 = nn.Linear(256, 256)
-        self.l3 = nn.Linear(256, action_dim)
-        
-        self.max_action = max_action
-        
-    def forward(self, state):
-        a = F.relu(self.l1(state))
-        a = F.relu(self.l2(a))
-        a = torch.sigmoid(self.l3(a)) * self.max_action
-        return a
+#include <algorithm>
+#include <chrono>
+#include <thread>
+#include <condition_variable>
+#include <iostream>
+#include <fstream>
+#include <sstream>
+#include <iomanip>
+#include <cstdio>
+#include <cstring>
+#ifndef _WIN32
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
-# Critic网络，输入状态和动作，输出Q值
-class Critic(nn.Module):
-    def __init__(self, state_dim, action_dim):
-        super(Critic, self).__init__()
-        
-        # Q1
-        self.l1 = nn.Linear(state_dim + action_dim, 256)
-        self.l2 = nn.Linear(256, 256)
-        self.l3 = nn.Linear(256, 1)
-        
-        # Q2
-        self.l4 = nn.Linear(state_dim + action_dim, 256)
-        self.l5 = nn.Linear(256, 256)
-        self.l6 = nn.Linear(256, 1)
-        
-    def forward(self, state, action):
-        sa = torch.cat([state, action], 1)
-        
-        q1 = F.relu(self.l1(sa))
-        q1 = F.relu(self.l2(q1))
-        q1 = self.l3(q1)
-        
-        q2 = F.relu(self.l4(sa))
-        q2 = F.relu(self.l5(q2))
-        q2 = self.l6(q2)
-        
-        return q1, q2
-    
-    def Q1(self, state, action):
-        sa = torch.cat([state, action], 1)
-        
-        q1 = F.relu(self.l1(sa))
-        q1 = F.relu(self.l2(q1))
-        q1 = self.l3(q1)
-        
-        return q1
+#include "db/column_family.h"
+#include "db/db_impl/db_impl.h"
+#include "rocksdb/env.h"
+#include "rocksdb/options.h"
+#include "rocksdb/status.h"
 
-# 经验回放缓冲区
-class ReplayBuffer:
-    def __init__(self, state_dim, action_dim, max_size=int(1e6)):
-        self.max_size = max_size
-        self.ptr = 0
-        self.size = 0
-        
-        self.state = np.zeros((max_size, state_dim))
-        self.action = np.zeros((max_size, action_dim))
-        self.next_state = np.zeros((max_size, state_dim))
-        self.reward = np.zeros((max_size, 1))
-        self.not_done = np.zeros((max_size, 1))
-        
-        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    
-    def add(self, state, action, next_state, reward, done):
-        self.state[self.ptr] = state
-        self.action[self.ptr] = action
-        self.next_state[self.ptr] = next_state
-        self.reward[self.ptr] = reward
-        self.not_done[self.ptr] = 1. - done
-        
-        self.ptr = (self.ptr + 1) % self.max_size
-        self.size = min(self.size + 1, self.max_size)
-    
-    def sample(self, batch_size):
-        ind = np.random.randint(0, self.size, size=batch_size)
-        
-        return (
-            torch.FloatTensor(self.state[ind]).to(self.device),
-            torch.FloatTensor(self.action[ind]).to(self.device),
-            torch.FloatTensor(self.next_state[ind]).to(self.device),
-            torch.FloatTensor(self.reward[ind]).to(self.device),
-            torch.FloatTensor(self.not_done[ind]).to(self.device)
-        )
+namespace ROCKSDB_NAMESPACE {
 
-    def sample_recent(self, batch_size, recent_window):
-        """优先从最近窗口采样，适合阶段切换后的快速适应"""
-        recent_count = min(int(recent_window), self.size)
-        if recent_count <= 0:
-            return self.sample(batch_size)
-        # 环形缓冲区：ptr 指向下一次写入位置，最近样本为 ptr-1, ptr-2 ...
-        recent_indices = np.array(
-            [(self.ptr - 1 - i) % self.max_size for i in range(recent_count)],
-            dtype=np.int64,
-        )
-        ind = np.random.choice(recent_indices, size=batch_size, replace=True)
-        return (
-            torch.FloatTensor(self.state[ind]).to(self.device),
-            torch.FloatTensor(self.action[ind]).to(self.device),
-            torch.FloatTensor(self.next_state[ind]).to(self.device),
-            torch.FloatTensor(self.reward[ind]).to(self.device),
-            torch.FloatTensor(self.not_done[ind]).to(self.device),
-        )
+// 定义单例实例
+RLMAMLTManager* RLMAMLTManager::instance_ = nullptr;
 
-    def sample_mixed(self, batch_size, recent_ratio=0.0, recent_window=0):
-        """混合采样：recent_ratio 比例来自最近窗口，其余来自全局"""
-        if recent_ratio <= 0.0 or recent_window <= 0:
-            return self.sample(batch_size)
-        recent_count = min(int(recent_window), self.size)
-        if recent_count <= 0:
-            return self.sample(batch_size)
-        n_recent = int(batch_size * recent_ratio)
-        n_recent = max(0, min(n_recent, batch_size))
-        n_global = batch_size - n_recent
-        recent_indices = np.array(
-            [(self.ptr - 1 - i) % self.max_size for i in range(recent_count)],
-            dtype=np.int64,
-        )
-        sampled = []
-        if n_recent > 0:
-            sampled.append(np.random.choice(recent_indices, size=n_recent, replace=True))
-        if n_global > 0:
-            sampled.append(np.random.randint(0, self.size, size=n_global))
-        ind = np.concatenate(sampled) if len(sampled) > 1 else sampled[0]
-        np.random.shuffle(ind)
-        return (
-            torch.FloatTensor(self.state[ind]).to(self.device),
-            torch.FloatTensor(self.action[ind]).to(self.device),
-            torch.FloatTensor(self.next_state[ind]).to(self.device),
-            torch.FloatTensor(self.reward[ind]).to(self.device),
-            torch.FloatTensor(self.not_done[ind]).to(self.device),
-        )
+// 全局日志文件流
+static std::ofstream manager_log_file;
+static std::mutex manager_log_mutex;
 
-# DDPG算法实现
-class DDPG:
-    def __init__(
-        self,
-        state_dim,
-        action_dim,
-        max_action,
-        discount=0.99,
-        tau=0.005,
-        policy_noise=0.2,
-        noise_clip=0.5,
-        policy_freq=2
-    ):
-        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        
-        self.actor = Actor(state_dim, action_dim, max_action).to(self.device)
-        self.actor_target = copy.deepcopy(self.actor)
-        self.actor_optimizer = torch.optim.Adam(self.actor.parameters(), lr=3e-4)
-        
-        self.critic = Critic(state_dim, action_dim).to(self.device)
-        self.critic_target = copy.deepcopy(self.critic)
-        self.critic_optimizer = torch.optim.Adam(self.critic.parameters(), lr=3e-4)
-        
-        self.max_action = max_action
-        self.discount = discount
-        self.tau = tau
-        self.policy_noise = policy_noise
-        self.noise_clip = noise_clip
-        self.policy_freq = policy_freq
-        self.action_temperature = 0.6
-        
-        self.total_it = 0
-        
-        self.state_dim = state_dim
-        self.action_dim = action_dim
-        
-        # 创建经验回放缓冲区
-        self.replay_buffer = ReplayBuffer(state_dim, action_dim)
-    
-    def select_action(self, state, add_noise=True, noise_scale=1.0):
-        state = torch.FloatTensor(state.reshape(1, -1)).to(self.device)
-        logits = self.actor(state).cpu().data.numpy().flatten()
-        
-        if add_noise:
-            # 探索噪声采用衰减策略：前期探索，后期收敛
-            sigma = max(0.03, self.max_action * 0.12 * np.exp(-self.total_it / 5000.0))
-            sigma *= max(1.0, float(noise_scale))
-            noise = np.random.normal(0, sigma, size=self.action_dim)
-            logits = logits + noise
+// 初始化管理器日志文件
+void InitializeManagerLogFile() {
+  std::lock_guard<std::mutex> lock(manager_log_mutex);
+  if (!manager_log_file.is_open()) {
+    auto now = std::chrono::system_clock::now();
+    auto time_t_val = std::chrono::system_clock::to_time_t(now);
+    std::stringstream ss;
+    ss << "/tmp/rlmamlt_manager_" << std::put_time(std::localtime(&time_t_val), "%Y%m%d_%H%M%S") << ".log";
+    manager_log_file.open(ss.str(), std::ios::app);
+  }
+}
 
-        # 低温 softmax：减弱“天然趋于均匀”的倾向，拉开各维度差异
-        scaled = logits / self.action_temperature
-        scaled = scaled - np.max(scaled)  # 数值稳定
-        exp_scaled = np.exp(scaled)
-        prob = exp_scaled / np.sum(exp_scaled)
+// 写入管理器日志文件
+void WriteManagerLog(const std::string& message) {
+  std::lock_guard<std::mutex> lock(manager_log_mutex);
+  if (manager_log_file.is_open()) {
+    auto now = std::chrono::system_clock::now();
+    auto time_t_val = std::chrono::system_clock::to_time_t(now);
+    manager_log_file << "[" << std::put_time(std::localtime(&time_t_val), "%Y-%m-%d %H:%M:%S") << "] " << message << std::endl;
+    manager_log_file.flush();
+  }
+}
 
-        return prob
-    
-    def train(self, batch_size=16, recent_ratio=0.0, recent_window=0):
-        self.total_it += 1
-        
-        # 如果缓冲区中的样本不足以训练，则跳过
-        if self.replay_buffer.size < batch_size:
-            return
-        
-        # 从回放缓冲区中采样（支持近期优先采样）
-        state, action, next_state, reward, not_done = self.replay_buffer.sample_mixed(
-            batch_size, recent_ratio=recent_ratio, recent_window=recent_window
-        )
-        
-        # 计算目标Q值
-        with torch.no_grad():
-            # 选择下一个动作并添加目标策略平滑噪声
-            noise = (
-                torch.randn_like(action) * self.policy_noise
-            ).clamp(-self.noise_clip, self.noise_clip)
-            
-            # 训练时也使用与推理一致的softmax动作语义，避免“训练动作空间”和“执行动作空间”不一致
-            next_logits = (self.actor_target(next_state) + noise).clamp(0, self.max_action)
-            next_action = torch.softmax(next_logits / self.action_temperature, dim=1)
-            
-            # 计算目标Q值
-            target_Q1, target_Q2 = self.critic_target(next_state, next_action)
-            target_Q = torch.min(target_Q1, target_Q2)
-            target_Q = reward + not_done * self.discount * target_Q
-        
-        # 计算当前Q值
-        current_Q1, current_Q2 = self.critic(state, action)
-        
-        # 计算Critic损失
-        critic_loss = F.mse_loss(current_Q1, target_Q) + F.mse_loss(current_Q2, target_Q)
-        
-        # 优化Critic
-        self.critic_optimizer.zero_grad()
-        critic_loss.backward()
-        self.critic_optimizer.step()
-        
-        # 延迟策略更新
-        if self.total_it % self.policy_freq == 0:
-            # 计算Actor损失
-            actor_logits = self.actor(state).clamp(0, self.max_action)
-            actor_action = torch.softmax(actor_logits / self.action_temperature, dim=1)
-            actor_loss = -self.critic.Q1(state, actor_action).mean()
-            
-            # 优化Actor
-            self.actor_optimizer.zero_grad()
-            actor_loss.backward()
-            self.actor_optimizer.step()
-            
-            # 更新目标网络
-            for param, target_param in zip(self.critic.parameters(), self.critic_target.parameters()):
-                target_param.data.copy_(self.tau * param.data + (1 - self.tau) * target_param.data)
-            
-            for param, target_param in zip(self.actor.parameters(), self.actor_target.parameters()):
-                target_param.data.copy_(self.tau * param.data + (1 - self.tau) * target_param.data)
-                
-    def save(self, filename):
-        torch.save(self.critic.state_dict(), filename + "_critic")
-        torch.save(self.critic_optimizer.state_dict(), filename + "_critic_optimizer") #did not see this
-        
-        torch.save(self.actor.state_dict(), filename + "_actor")
-        torch.save(self.actor_optimizer.state_dict(), filename + "_actor_optimizer") #did not see this either
-    
-    def load(self, filename):
-        self.critic.load_state_dict(torch.load(filename + "_critic"))
-        self.critic_optimizer.load_state_dict(torch.load(filename + "_critic_optimizer"))
-        self.critic_target = copy.deepcopy(self.critic)
-        
-        self.actor.load_state_dict(torch.load(filename + "_actor"))
-        self.actor_optimizer.load_state_dict(torch.load(filename + "_actor_optimizer"))
-        self.actor_target = copy.deepcopy(self.actor)
-        
-    def add_experience(self, state, action, next_state, reward, done):
-        """
-        添加经验到回放缓冲区
-        """
-        self.replay_buffer.add(state, action, next_state, reward, done)
+RLMAMLTManager* RLMAMLTManager::GetInstance() {
+  if (instance_ == nullptr) {
+    instance_ = new RLMAMLTManager();
+  }
+  return instance_;
+}
 
-# 计算奖励函数
-def calculate_reward(throughput, prev_throughput, latency, prev_latency):
-    """
-    根据吞吐量和延迟计算奖励
-    """
-    throughput_reward = 0
-    if prev_throughput > 0:
-        throughput_reward = (throughput - prev_throughput) / prev_throughput #预期调整后吞吐量越大，奖励越大
-    
-    latency_reward = 0
-    if prev_latency > 0:
-        latency_reward = (prev_latency - latency) / prev_latency  #预期调整后延迟越小，奖励越大
-    
-    # 综合奖励，更注重吞吐量
-    reward = 0.7 * throughput_reward + 0.3 * latency_reward
-    
-    # 限制奖励范围
-    reward = np.clip(reward, -1, 1) #奖励范围限制在-1到1之间
-    
-    return reward
+RLMAMLTManager::RLMAMLTManager()
+    : client_(nullptr),
+      use_embedded_mode_(false),
+      embedded_state_dim_(10),
+      embedded_action_dim_(10),
+      stop_monitoring_(false),
+      last_ops_count_(0),
+      last_time_(std::chrono::high_resolution_clock::now()),
+      task_complete_(false),
+      current_task_id_(0) {}
 
-# 构建状态向量
-def build_state_vector(cf_stats_list, total_ops, total_inserts, total_updates): #每棵树的内存，任务的操作数，插入操作数，更新操作数
-    """
-    根据列族统计信息构建状态向量
-    """
-    # 计算全局的写入比例  
-    global_write_ratio = 0    
-    if total_ops > 0:
-        global_write_ratio = total_inserts / total_ops
+RLMAMLTManager::~RLMAMLTManager() {
+  StopPerformanceMonitoring();
+  StopBackgroundAllocationWorker();
+  if (client_) {
+    client_->Close();
+  }
+}
+
+Status RLMAMLTManager::Initialize(const std::string& server_ip, int server_port) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  
+  use_embedded_mode_ = false;
+  
+  if (!client_) {
+    client_.reset(new RLMAMLTClient(server_ip, server_port));
+    return client_->Connect();
+  }
+  
+  return Status::OK();
+}
+
+Status RLMAMLTManager::InitializeEmbedded(int state_dim, int action_dim) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  
+  use_embedded_mode_ = true;
+  embedded_state_dim_ = state_dim;
+  embedded_action_dim_ = action_dim;
+  
+  // 初始化操作统计
+  embedded_cf_inserts_.clear();
+  embedded_cf_updates_.clear();
+  
+  WriteManagerLog("初始化嵌入模式: state_dim=" + std::to_string(state_dim) + 
+                  ", action_dim=" + std::to_string(action_dim));
+  
+  return Status::OK();
+}
+
+void RLMAMLTManager::RegisterColumnFamily(uint32_t cf_id, ColumnFamilyHandle* cf_handle) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  
+  if (cf_handle) {
+    cf_handles_[cf_id] = cf_handle;
+    cf_operations_count_[cf_id] = 0;
+    total_operations_count_[cf_id] = 0;
     
-    # 构建状态向量：每个列族的操作比例和写入比例，全局写入比例   
-    state = []
+    if (client_) {
+      auto* cfd = static_cast_with_check<ColumnFamilyHandleImpl>(cf_handle)->cfd();
+      if (cfd) {
+        const auto& mutable_cf_options = cfd->GetLatestMutableCFOptions();
+        client_->ReportTreeStats(cf_id, 0, mutable_cf_options.write_buffer_size);
+      }
+    }
+  }
+}
+
+void RLMAMLTManager::UnregisterColumnFamily(uint32_t cf_id) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  
+  cf_handles_.erase(cf_id);
+  cf_operations_count_.erase(cf_id);
+  total_operations_count_.erase(cf_id);
+}
+
+void RLMAMLTManager::ReportOperation(const std::string& operation_type, uint32_t cf_id) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  
+  if (use_embedded_mode_) {
+    // 嵌入模式：只更新本地统计
+    cf_operations_count_[cf_id]++;
+    total_operations_count_[cf_id]++;
     
-    for cf_stats in cf_stats_list:
-        cf_ops = cf_stats['inserts'] + cf_stats['updates']
-        cf_ratio = 0
-        if total_ops > 0:
-            cf_ratio = cf_ops / total_ops  #每棵树的操作数占总操作数的比例
-        
-        cf_write_ratio = 0
-        if cf_ops > 0:
-            cf_write_ratio = cf_stats['inserts'] / cf_ops
-        
-        # 添加此列族的特征
-        state.append(cf_ratio)    
-        state.append(cf_write_ratio)  
+    if (operation_type == "insert") {
+      embedded_cf_inserts_[cf_id]++;
+    } else if (operation_type == "update") {
+      embedded_cf_updates_[cf_id]++;
+    }
+  } else {
+    // Socket模式：发送到服务器
+    if (client_) {
+      client_->ReportOperation(operation_type, cf_id);
+    }
     
-    # 添加全局写入比例
-    state.append(global_write_ratio)
+    // 更新操作计数
+    cf_operations_count_[cf_id]++;
+    total_operations_count_[cf_id]++;
+  }
+}
+
+void RLMAMLTManager::ReportLatency(double latency_ms) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  
+  if (use_embedded_mode_) {
+    // 嵌入模式：保留最近10个任务的延迟
+    // 原因：
+    // 1. Reward计算需要当前任务的延迟（不是平均值）
+    // 2. 保留少量历史数据可用于平滑处理或统计分析
+    // 3. 10个任务的开销：10 * 8字节 = 80字节，非常小
+    // 4. 如果任务数 <= 10，可以反映所有任务的延迟
+    recent_latencies_.push_back(latency_ms);
+    if (recent_latencies_.size() > 10) {
+      recent_latencies_.erase(recent_latencies_.begin());
+    }
+  }
+  // Socket模式下延迟通过ReportPerformanceMetrics报告，不需要单独处理
+}
+
+Status RLMAMLTManager::UpdateMemoryAllocation(DB* db) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  
+  if (!db) {
+    std::cerr << "数据库未初始化" << std::endl;
+    return Status::InvalidArgument("数据库未初始化");
+  }
+  
+  if (!use_embedded_mode_ && !client_) {
+    std::cerr << "客户端未初始化" << std::endl;
+    return Status::InvalidArgument("客户端未初始化");
+  }
+  
+  try {
+    // 初始化日志文件
+    InitializeManagerLogFile();
     
-    return np.array(state, dtype=np.float32) 
+    // 获取所有Column Family的ID
+    std::vector<uint32_t> cf_ids;
+    for (const auto& pair : cf_handles_) {
+      cf_ids.push_back(pair.first);
+    }
+    std::sort(cf_ids.begin(), cf_ids.end());
+    
+    WriteManagerLog("当前注册的CF数量: " + std::to_string(cf_ids.size()));
+    for (uint32_t cf_id : cf_ids) {
+      WriteManagerLog("注册的CF ID: " + std::to_string(cf_id));
+    }
+    
+    if (cf_ids.empty()) {
+      std::cerr << "没有需要调整的Column Family" << std::endl;
+      WriteManagerLog("错误: 没有注册的Column Family");
+      return Status::OK();
+    }
+    
+    // 获取内存分配建议
+    WriteManagerLog("请求内存分配建议...");
+    std::unordered_map<uint32_t, double> allocations;
+    Status s;
+    
+    if (use_embedded_mode_) {
+      s = GetEmbeddedAllocation(cf_ids, &allocations);
+    } else {
+      if (!client_) {
+        return Status::InvalidArgument("客户端未初始化");
+      }
+      s = client_->GetMemoryAllocation(cf_ids, &allocations);
+    }
+    
+    if (!s.ok()) {
+      std::cerr << "获取内存分配建议失败: " << s.ToString() << std::endl;
+      return s;
+    }
+    
+    if (allocations.empty()) {
+      std::cerr << "未收到有效的内存分配建议" << std::endl;
+      return Status::InvalidArgument("未收到有效的内存分配建议");
+    }
+    
+    WriteManagerLog("收到内存分配建议，CF数量: " + std::to_string(allocations.size()));
+    for (const auto& pair : allocations) {
+      WriteManagerLog("CF " + std::to_string(pair.first) + " 分配比例: " + std::to_string(pair.second));
+    }
+    
+    // 验证和修正分配比例
+    double total_ratio = 0.0;
+    for (const auto& pair : allocations) {
+      total_ratio += pair.second;
+    }
+    
+    WriteManagerLog("原始分配比例总和: " + std::to_string(total_ratio));
+    
+    // 如果总和不为1，进行归一化
+    if (total_ratio > 0.0 && std::abs(total_ratio - 1.0) > 0.01) {
+      WriteManagerLog("分配比例总和不为1，进行归一化...");
+      for (auto& pair : allocations) {
+        pair.second /= total_ratio;
+        WriteManagerLog("归一化后 CF " + std::to_string(pair.first) + " 分配比例: " + std::to_string(pair.second));
+      }
+    }
+    
+    // 设置固定的总内存预算为4GB
+    const size_t DB_WRITE_BUFFER_SIZE = 128ULL * 1024 * 1024; // 128MB总DB写缓冲区大小
+    WriteManagerLog("固定总DB写缓冲区大小: " + std::to_string(DB_WRITE_BUFFER_SIZE));
+    
+    // 应用内存分配
+    WriteManagerLog("应用内存分配...");
+    for (const auto& pair : allocations) {
+      uint32_t cf_id = pair.first;
+      double ratio = pair.second;
+      
+      auto it = cf_handles_.find(cf_id);
+      if (it != cf_handles_.end()) {
+        auto* cf_handle = it->second;
+        auto* cfd = static_cast_with_check<ColumnFamilyHandleImpl>(cf_handle)->cfd();
+        if (cfd) {
+          // ratio 是每棵树的write buffer size占比
+          // 计算每棵树的write_buffer_size = 占比 × 总DB写缓冲区大小
+          size_t new_write_buffer_size = static_cast<size_t>(ratio * DB_WRITE_BUFFER_SIZE);
+          
+          // 确保不小于最小值，不大于最大值
+          const size_t MIN_WRITE_BUFFER_SIZE = 64 * 1024;  // 64KB
+          const size_t MAX_WRITE_BUFFER_SIZE = DB_WRITE_BUFFER_SIZE;  // 不超过总预算
+          
+          if (new_write_buffer_size < MIN_WRITE_BUFFER_SIZE) {
+            new_write_buffer_size = MIN_WRITE_BUFFER_SIZE;
+          }
+          if (new_write_buffer_size > MAX_WRITE_BUFFER_SIZE) {
+            new_write_buffer_size = MAX_WRITE_BUFFER_SIZE;
+          }
+          
+          // 创建新选项
+          std::unordered_map<std::string, std::string> new_options;
+          new_options["write_buffer_size"] = std::to_string(new_write_buffer_size);
+          // target_file_size_base 等于 write_buffer_size
+          new_options["target_file_size_base"] = std::to_string(new_write_buffer_size);
+          // max_bytes_for_level_base 等于 4 * target_file_size_base
+          new_options["max_bytes_for_level_base"] = std::to_string(new_write_buffer_size * 4);
+          
+          // 设置新选项
+          std::string log_msg = "设置Column Family " + std::to_string(cf_id) + 
+                               " 的write_buffer_size为 " + std::to_string(new_write_buffer_size) +
+                               " (总内存比例: " + std::to_string(ratio) + ")";
+          WriteManagerLog(log_msg);
+          s = db->SetOptions(cf_handle, new_options);
+          if (!s.ok()) {
+            std::cerr << "设置Column Family " << cf_id << " 的选项失败: " 
+                      << s.ToString() << std::endl;
+            return s;
+          }
+          
+          // 重新报告LSM树统计信息（仅在socket模式）
+          if (!use_embedded_mode_ && client_) {
+            client_->ReportTreeStats(cf_id, 0, new_write_buffer_size);
+          }
+        }
+      } else {
+        WriteManagerLog("警告: 未找到CF ID " + std::to_string(cf_id) + " 的句柄");
+      }
+    }
+    
+    WriteManagerLog("内存分配更新完成");
+    return Status::OK();
+  } catch (const std::exception& e) {
+    std::cerr << "更新内存分配时发生异常: " << e.what() << std::endl;
+    return Status::IOError("更新内存分配时发生异常");
+  }
+}
+
+Status RLMAMLTManager::ApplyAllocationsToDB(
+    DB* db,
+    const std::unordered_map<uint32_t, double>& allocations,
+    bool log_apply_details) {
+  const size_t DB_WRITE_BUFFER_SIZE = 128ULL * 1024 * 1024;
+  const size_t MIN_WRITE_BUFFER_SIZE = 64 * 1024;
+  const size_t MAX_WRITE_BUFFER_SIZE = DB_WRITE_BUFFER_SIZE;
+  std::unordered_map<uint32_t, ColumnFamilyHandle*> handles_copy;
+  bool use_embedded = false;
+  bool has_client = false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    handles_copy = cf_handles_;
+    use_embedded = use_embedded_mode_;
+    has_client = (client_ != nullptr);
+  }
+  if (log_apply_details) {
+    WriteManagerLog("应用内存分配...");
+  }
+  for (const auto& pair : allocations) {
+    uint32_t cf_id = pair.first;
+    double ratio = pair.second;
+    auto it = handles_copy.find(cf_id);
+    if (it == handles_copy.end()) continue;
+    ColumnFamilyHandle* cf_handle = it->second;
+    auto* cfd = static_cast_with_check<ColumnFamilyHandleImpl>(cf_handle)->cfd();
+    if (!cfd) continue;
+    size_t new_write_buffer_size = static_cast<size_t>(ratio * DB_WRITE_BUFFER_SIZE);
+    if (new_write_buffer_size < MIN_WRITE_BUFFER_SIZE) new_write_buffer_size = MIN_WRITE_BUFFER_SIZE;
+    if (new_write_buffer_size > MAX_WRITE_BUFFER_SIZE) new_write_buffer_size = MAX_WRITE_BUFFER_SIZE;
+    std::unordered_map<std::string, std::string> new_options;
+    new_options["write_buffer_size"] = std::to_string(new_write_buffer_size);
+    new_options["target_file_size_base"] = std::to_string(new_write_buffer_size);
+    new_options["max_bytes_for_level_base"] = std::to_string(new_write_buffer_size * 4);
+    Status s = db->SetOptions(cf_handle, new_options);
+    if (!s.ok()) {
+      WriteManagerLog("ApplyAllocationsToDB: CF " + std::to_string(cf_id) + " SetOptions 失败");
+      return s;
+    }
+    if (log_apply_details) {
+      std::string log_msg = "设置Column Family " + std::to_string(cf_id) +
+                           " 的write_buffer_size为 " + std::to_string(new_write_buffer_size) +
+                           " (总内存比例: " + std::to_string(ratio) + ")";
+      WriteManagerLog(log_msg);
+    }
+    if (!use_embedded && has_client && client_) {
+      client_->ReportTreeStats(cf_id, 0, new_write_buffer_size);
+    }
+  }
+  if (log_apply_details) {
+    WriteManagerLog("内存分配更新完成");
+  }
+  return Status::OK();
+}
+
+void RLMAMLTManager::LogEmbeddedAllocationDetails(
+    uint32_t task_id,
+    const std::unordered_map<uint32_t, double>& allocations) {
+  InitializeManagerLogFile();
+  WriteManagerLog("[副线程] 任务 " + std::to_string(task_id) + " 收到内存分配建议，CF数量: " +
+                  std::to_string(allocations.size()));
+  for (const auto& pair : allocations) {
+    WriteManagerLog("CF " + std::to_string(pair.first) + " 分配比例: " + std::to_string(pair.second));
+  }
+  double total_ratio = 0.0;
+  for (const auto& pair : allocations) total_ratio += pair.second;
+  WriteManagerLog("原始分配比例总和: " + std::to_string(total_ratio));
+  const size_t DB_WRITE_BUFFER_SIZE = 128ULL * 1024 * 1024;
+  WriteManagerLog("固定总DB写缓冲区大小: " + std::to_string(DB_WRITE_BUFFER_SIZE));
+}
+
+static std::string FormatWallClockString() {
+  auto now = std::chrono::system_clock::now();
+  auto time_t_val = std::chrono::system_clock::to_time_t(now);
+  std::ostringstream oss;
+  oss << std::put_time(std::localtime(&time_t_val), "%Y-%m-%d %H:%M:%S");
+  return oss.str();
+}
+
+void RLMAMLTManager::LogEmbeddedMainThreadWriteStart(uint32_t task_id) {
+  InitializeManagerLogFile();
+  WriteManagerLog("[主线程] 任务 " + std::to_string(task_id) + " 数据写入开始 (wall clock: " +
+                  FormatWallClockString() + ")");
+}
+
+void RLMAMLTManager::LogEmbeddedMainThreadWriteEnd(uint32_t task_id, double write_elapsed_sec) {
+  InitializeManagerLogFile();
+  WriteManagerLog("[主线程] 任务 " + std::to_string(task_id) + " 数据写入结束 (wall clock: " +
+                  FormatWallClockString() + "), 本任务纯写入耗时: " + std::to_string(write_elapsed_sec) + " 秒");
+}
+
+Status RLMAMLTManager::ParseAllocationsFromResponse(
+    const std::string& response,
+    std::unordered_map<uint32_t, double>* allocations) {
+  allocations->clear();
+  size_t alloc_pos = response.find("\"allocations\"");
+  if (alloc_pos == std::string::npos) {
+    return Status::InvalidArgument("响应中未找到allocations字段");
+  }
+  size_t start_pos = response.find('{', alloc_pos);
+  if (start_pos == std::string::npos) {
+    return Status::InvalidArgument("无效的JSON响应");
+  }
+  size_t pos = start_pos + 1;
+  while (pos < response.length()) {
+    while (pos < response.length() &&
+           (response[pos] == ' ' || response[pos] == '\n' || response[pos] == '\t')) pos++;
+    if (pos >= response.length() || response[pos] == '}') break;
+    if (response[pos] != '"') break;
+    size_t key_start = pos + 1;
+    size_t key_end = response.find('"', key_start);
+    if (key_end == std::string::npos) break;
+    std::string key_str = response.substr(key_start, key_end - key_start);
+    uint32_t cf_id = static_cast<uint32_t>(std::stoul(key_str));
+    pos = key_end + 1;
+    while (pos < response.length() && response[pos] != ':') pos++;
+    if (pos >= response.length()) break;
+    pos++;
+    while (pos < response.length() &&
+           (response[pos] == ' ' || response[pos] == '\n' || response[pos] == '\t')) pos++;
+    size_t value_end = pos;
+    while (value_end < response.length() &&
+           response[value_end] != ',' && response[value_end] != '}') value_end++;
+    std::string value_str = response.substr(pos, value_end - pos);
+    (*allocations)[cf_id] = std::stod(value_str);
+    pos = value_end;
+    if (pos < response.length() && response[pos] == ',') pos++;
+  }
+  if (allocations->empty()) {
+    return Status::InvalidArgument("allocations为空");
+  }
+  return Status::OK();
+}
+
+Status RLMAMLTManager::StartEmbeddedPythonWorker() {
+  std::lock_guard<std::mutex> lock(embedded_worker_mutex_);
+  if (embedded_worker_running_) {
+    return Status::OK();
+  }
+#ifdef _WIN32
+  return Status::NotSupported("Windows暂不支持常驻Python worker");
+#else
+  std::string script_paths[] = {
+      "./rlmamlt_embedded.py", "rlmamlt_embedded.py", "../rlmamlt_embedded.py"};
+  std::string script_path;
+  for (const auto& path : script_paths) {
+    std::ifstream test_file(path);
+    if (test_file.good()) {
+      script_path = path;
+      break;
+    }
+  }
+  if (script_path.empty()) {
+    return Status::NotFound("未找到rlmamlt_embedded.py");
+  }
+
+  int to_child[2];
+  int from_child[2];
+  if (pipe(to_child) != 0 || pipe(from_child) != 0) {
+    return Status::IOError("创建pipe失败");
+  }
+
+  pid_t pid = fork();
+  if (pid < 0) {
+    close(to_child[0]);
+    close(to_child[1]);
+    close(from_child[0]);
+    close(from_child[1]);
+    return Status::IOError("fork失败");
+  }
+
+  if (pid == 0) {
+    dup2(to_child[0], STDIN_FILENO);
+    dup2(from_child[1], STDOUT_FILENO);
+    close(to_child[0]);
+    close(to_child[1]);
+    close(from_child[0]);
+    close(from_child[1]);
+    execlp("python3", "python3", script_path.c_str(), "--worker", static_cast<char*>(nullptr));
+    _exit(1);
+  }
+
+  close(to_child[0]);
+  close(from_child[1]);
+  embedded_worker_in_ = fdopen(to_child[1], "w");
+  embedded_worker_out_ = fdopen(from_child[0], "r");
+  if (!embedded_worker_in_ || !embedded_worker_out_) {
+    if (embedded_worker_in_) fclose(embedded_worker_in_);
+    if (embedded_worker_out_) fclose(embedded_worker_out_);
+    kill(pid, SIGTERM);
+    waitpid(pid, nullptr, 0);
+    return Status::IOError("fdopen失败");
+  }
+  setvbuf(embedded_worker_in_, nullptr, _IONBF, 0);
+  setvbuf(embedded_worker_out_, nullptr, _IONBF, 0);
+  embedded_worker_pid_ = static_cast<int>(pid);
+  embedded_worker_running_ = true;
+  WriteManagerLog("已启动常驻Python worker");
+  return Status::OK();
+#endif
+}
+
+void RLMAMLTManager::StopEmbeddedPythonWorker() {
+  std::lock_guard<std::mutex> lock(embedded_worker_mutex_);
+  if (!embedded_worker_running_) {
+    return;
+  }
+#ifndef _WIN32
+  if (embedded_worker_in_) {
+    fprintf(embedded_worker_in_, "{\"cmd\":\"shutdown\"}\n");
+    fflush(embedded_worker_in_);
+  }
+  if (embedded_worker_in_) {
+    fclose(embedded_worker_in_);
+    embedded_worker_in_ = nullptr;
+  }
+  if (embedded_worker_out_) {
+    fclose(embedded_worker_out_);
+    embedded_worker_out_ = nullptr;
+  }
+  if (embedded_worker_pid_ > 0) {
+    waitpid(static_cast<pid_t>(embedded_worker_pid_), nullptr, 0);
+  }
+  embedded_worker_pid_ = -1;
+  embedded_worker_running_ = false;
+  WriteManagerLog("已停止常驻Python worker");
+#endif
+}
+
+Status RLMAMLTManager::SendEmbeddedWorkerRequest(const std::string& json_data,
+                                                 std::string* response) {
+  response->clear();
+  Status s = StartEmbeddedPythonWorker();
+  if (!s.ok()) {
+    return s;
+  }
+#ifdef _WIN32
+  return Status::NotSupported("Windows暂不支持常驻Python worker");
+#else
+  std::lock_guard<std::mutex> lock(embedded_worker_mutex_);
+  if (!embedded_worker_running_ || !embedded_worker_in_ || !embedded_worker_out_) {
+    return Status::IOError("常驻Python worker未就绪");
+  }
+  fprintf(embedded_worker_in_, "%s\n", json_data.c_str());
+  fflush(embedded_worker_in_);
+  char buffer[8192];
+  if (fgets(buffer, sizeof(buffer), embedded_worker_out_) == nullptr) {
+    return Status::IOError("读取常驻Python worker响应失败");
+  }
+  *response = buffer;
+  return Status::OK();
+#endif
+}
+
+// 调用 Python 脚本并解析 allocations 响应（供 GetEmbeddedAllocation 与 GetEmbeddedAllocationWithData 共用）
+static Status RunEmbeddedPythonScript(const std::string& json_data,
+                                      std::unordered_map<uint32_t, double>* allocations) {
+  std::string script_paths[] = {
+    "./rlmamlt_embedded.py", "rlmamlt_embedded.py", "../rlmamlt_embedded.py"
+  };
+  std::string command;
+  bool script_found = false;
+  for (const auto& path : script_paths) {
+    std::ifstream test_file(path);
+    if (test_file.good()) {
+      command = "python3 " + path + " '" + json_data + "'";
+      script_found = true;
+      break;
+    }
+  }
+  if (!script_found) {
+    command = "python3 ./rlmamlt_embedded.py '" + json_data + "'";
+    WriteManagerLog("警告: 未找到rlmamlt_embedded.py，使用默认路径");
+  }
+  FILE* pipe = popen(command.c_str(), "r");
+  if (!pipe) return Status::IOError("无法启动Python脚本");
+  char buffer[4096];
+  std::string response;
+  while (fgets(buffer, sizeof(buffer), pipe) != nullptr) response += buffer;
+  int status = pclose(pipe);
+  if (status != 0) return Status::InvalidArgument("Python脚本执行失败");
+  size_t alloc_pos = response.find("\"allocations\"");
+  if (alloc_pos == std::string::npos) return Status::InvalidArgument("响应中未找到allocations字段");
+  size_t start_pos = response.find('{', alloc_pos);
+  if (start_pos == std::string::npos) return Status::InvalidArgument("无效的JSON响应");
+  size_t pos = start_pos + 1;
+  while (pos < response.length()) {
+    while (pos < response.length() &&
+           (response[pos] == ' ' || response[pos] == '\n' || response[pos] == '\t')) pos++;
+    if (pos >= response.length() || response[pos] == '}') break;
+    if (response[pos] != '"') break;
+    size_t key_start = pos + 1;
+    size_t key_end = response.find('"', key_start);
+    if (key_end == std::string::npos) break;
+    std::string key_str = response.substr(key_start, key_end - key_start);
+    uint32_t cf_id = static_cast<uint32_t>(std::stoul(key_str));
+    pos = key_end + 1;
+    while (pos < response.length() && response[pos] != ':') pos++;
+    if (pos >= response.length()) break;
+    pos++;
+    while (pos < response.length() &&
+           (response[pos] == ' ' || response[pos] == '\n' || response[pos] == '\t')) pos++;
+    size_t value_end = pos;
+    while (value_end < response.length() &&
+           response[value_end] != ',' && response[value_end] != '}') value_end++;
+    std::string value_str = response.substr(pos, value_end - pos);
+    (*allocations)[cf_id] = std::stod(value_str);
+    pos = value_end;
+    if (pos < response.length() && response[pos] == ',') pos++;
+  }
+  return Status::OK();
+}
+
+double RLMAMLTManager::GetColumnFamilyWriteRatio(uint32_t cf_id) const {
+  std::lock_guard<std::mutex> lock(mutex_);
+  
+  uint64_t total_operations = 0;
+  for (const auto& pair : cf_operations_count_) {
+    total_operations += pair.second;
+  }
+  
+  if (total_operations == 0) {
+    return 0.0;
+  }
+  
+  auto it = cf_operations_count_.find(cf_id);
+  if (it != cf_operations_count_.end()) {
+    return static_cast<double>(it->second) / static_cast<double>(total_operations);
+  }
+  
+  return 0.0;
+}
+
+void RLMAMLTManager::StartPerformanceMonitoring(DB* db) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  
+  if (monitoring_thread_) {
+    return;  // 已经在监控
+  }
+  
+  stop_monitoring_ = false;
+  monitoring_thread_.reset(new std::thread(
+      &RLMAMLTManager::PerformanceMonitoringThread, this, db));
+}
+
+void RLMAMLTManager::StopPerformanceMonitoring() {
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!monitoring_thread_) {
+      return;  // 没有在监控
+    }
+    stop_monitoring_ = true;
+  }
+  
+  if (monitoring_thread_->joinable()) {
+    monitoring_thread_->join();
+  }
+  
+  monitoring_thread_.reset();
+}
+
+void RLMAMLTManager::PerformanceMonitoringThread(DB* db) {
+  std::cout << "Step into PerformanceMonitoringThread" << std::endl;
+  while (!stop_monitoring_) {
+    // 等待任务完成信号，添加超时机制
+    std::cout << "性能监控线程即将加锁" << std::endl;
+    std::unique_lock<std::mutex> lock(mutex_);
+    std::cout << "性能监控线程等待任务完成信号..." << std::endl;
+    
+    // 使用wait_for添加超时机制
+    if (!task_complete_cv_.wait_for(lock, std::chrono::seconds(60), 
+        [this] { return task_complete_ || stop_monitoring_; })) {
+      std::cerr << "等待任务完成信号超时（60秒）" << std::endl;
+      continue;
+    }
+    
+    if (stop_monitoring_) {
+      std::cout << "性能监控线程收到停止信号" << std::endl;
+      break;
+    }
+    
+    std::cout << "性能监控线程收到任务完成信号" << std::endl;
+    
+    // 重置任务完成标志
+    task_complete_ = false;
+    
+    // 释放锁，让其他线程有机会执行
+    lock.unlock();
+    
+    try {
+      // 更新性能指标
+      std::cout << "更新性能指标..." << std::endl;
+      UpdatePerformanceMetrics(db);
+      
+      // 更新内存分配
+      std::cout << "更新内存分配..." << std::endl;
+      Status s = UpdateMemoryAllocation(db);
+      if (!s.ok()) {
+        std::cerr << "更新内存分配失败: " << s.ToString() << std::endl;
+        // 继续执行，不中断
+      }
+      
+      // 重新获取锁来更新操作计数
+      lock.lock();
+      std::cout << "重置操作计数..." << std::endl;
+      for (auto& pair : cf_operations_count_) {
+        pair.second = 0;
+      }
+      lock.unlock();
+      
+      std::cout << "性能监控线程完成一轮处理" << std::endl;
+    } catch (const std::exception& e) {
+      std::cerr << "性能监控线程发生异常: " << e.what() << std::endl;
+      // 继续执行，不中断
+    }
+  }
+}
+
+void RLMAMLTManager::UpdatePerformanceMetrics(DB* db) {
+  if (!db) {
+    std::cerr << "数据库未初始化" << std::endl;
+    return;
+  }
+  
+  if (use_embedded_mode_) {
+    // 嵌入模式：只更新本地统计，不需要发送到服务器
+    return;
+  }
+  
+  if (!client_) {
+    std::cerr << "客户端未初始化" << std::endl;
+    return;
+  }
+  
+  try {
+    // 计算吞吐量
+    auto now = std::chrono::high_resolution_clock::now();
+    auto duration = std::chrono::duration_cast<std::chrono::seconds>(
+        now - last_time_).count();
+    
+    if (duration > 0) {
+      uint64_t ops_diff = 0;
+      for (const auto& pair : cf_operations_count_) {
+        ops_diff += pair.second;
+      }
+      
+      double throughput = static_cast<double>(ops_diff) / duration;
+      
+      // 计算平均延迟
+      double latency = 0.0;
+      if (!recent_latencies_.empty()) {
+        latency = std::accumulate(recent_latencies_.begin(), 
+                                recent_latencies_.end(), 0.0) / 
+                 recent_latencies_.size();
+      }
+      
+      // 尝试重连服务器
+      if (!client_->IsConnected()) {
+        std::cout << "尝试重新连接RLMAMLT服务器..." << std::endl;
+        Status s = client_->Connect();
+        if (!s.ok()) {
+          std::cerr << "重新连接失败: " << s.ToString() << std::endl;
+          return;
+        }
+      }
+      
+      // 报告性能指标，最多重试3次
+      int retry_count = 0;
+      Status s;
+      while (retry_count < 3) {
+        s = client_->ReportPerformanceMetrics(throughput, latency);
+        if (s.ok()) {
+          break;
+        }
+        std::cerr << "报告性能指标失败(尝试 " << (retry_count + 1) << "/3): " 
+                  << s.ToString() << std::endl;
+        retry_count++;
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+      }
+      
+      if (!s.ok()) {
+        std::cerr << "报告性能指标最终失败: " << s.ToString() << std::endl;
+        return;
+      }
+    }
+    
+    last_time_ = now;
+    last_ops_count_ = 0;
+    for (const auto& pair : cf_operations_count_) {
+      last_ops_count_ += pair.second;
+    }
+    
+  } catch (const std::exception& e) {
+    std::cerr << "更新性能指标时发生异常: " << e.what() << std::endl;
+  }
+}
+
+// 添加任务完成通知方法
+void RLMAMLTManager::NotifyTaskComplete() {
+  std::lock_guard<std::mutex> lock(mutex_);
+  task_complete_ = true;
+  task_complete_cv_.notify_all();
+  WriteManagerLog("任务完成信号已发送");
+}
+
+Status RLMAMLTManager::UpdateTaskId(uint32_t task_id) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  current_task_id_ = task_id;
+  
+  if (use_embedded_mode_) {
+    // 嵌入模式：保存任务ID，将在GetEmbeddedAllocation中传递给Python脚本
+    WriteManagerLog("任务ID更新（嵌入模式）: " + std::to_string(task_id));
+    return Status::OK();
+  }
+  
+  if (!client_) {
+    return Status::InvalidArgument("RLMAMLT客户端未初始化");
+  }
+  
+  Status s = client_->UpdateTaskId(task_id);
+  if (s.ok()) {
+    WriteManagerLog("任务ID更新成功: " + std::to_string(task_id));
+  } else {
+    WriteManagerLog("任务ID更新失败: " + s.ToString());
+  }
+  return s;
+}
+
+Status RLMAMLTManager::GetEmbeddedAllocation(
+    const std::vector<uint32_t>& cf_ids,
+    std::unordered_map<uint32_t, double>* allocations) {
+  
+  try {
+    // 计算性能指标
+    auto now = std::chrono::high_resolution_clock::now();
+    auto duration = std::chrono::duration_cast<std::chrono::seconds>(
+        now - last_time_).count();
+    
+    double throughput = 0.0;
+    if (duration > 0) {
+      uint64_t ops_diff = 0;
+      for (const auto& pair : cf_operations_count_) {
+        ops_diff += pair.second;
+      }
+      throughput = static_cast<double>(ops_diff) / duration;
+    }
+    
+    // 获取当前任务的延迟（使用最近一个任务的延迟，而不是平均值）
+    // 原因：reward计算需要当前任务的延迟，用于与前一个任务比较
+    double latency = 0.0;
+    if (!recent_latencies_.empty()) {
+      // 使用最近一个任务的延迟（最后一个元素）
+      latency = recent_latencies_.back();
+      // 如果需要平滑处理，可以使用平均值：
+      // latency = std::accumulate(recent_latencies_.begin(), 
+      //                          recent_latencies_.end(), 0.0) / 
+      //          recent_latencies_.size();
+    }
+    
+    // 构建JSON数据
+    std::ostringstream json_data;
+    json_data << "{";
+    json_data << "\"state_dim\":" << embedded_state_dim_ << ",";
+    json_data << "\"action_dim\":" << embedded_action_dim_ << ",";
+    json_data << "\"throughput\":" << throughput << ",";
+    json_data << "\"latency\":" << latency << ",";
+    
+    // CF操作计数
+    json_data << "\"cf_operations\":[";
+    uint64_t total_ops = 0;
+    for (uint32_t i = 0; i < static_cast<uint32_t>(cf_ids.size()); ++i) {
+      if (i > 0) json_data << ",";
+      uint64_t count = cf_operations_count_[cf_ids[i]];
+      json_data << count;
+      total_ops += count;
+    }
+    json_data << "],";
+    
+    // CF插入计数
+    json_data << "\"cf_inserts\":[";
+    for (uint32_t i = 0; i < static_cast<uint32_t>(cf_ids.size()); ++i) {
+      if (i > 0) json_data << ",";
+      json_data << embedded_cf_inserts_[cf_ids[i]];
+    }
+    json_data << "],";
+    
+    // CF更新计数
+    json_data << "\"cf_updates\":[";
+    for (uint32_t i = 0; i < static_cast<uint32_t>(cf_ids.size()); ++i) {
+      if (i > 0) json_data << ",";
+      json_data << embedded_cf_updates_[cf_ids[i]];
+    }
+    json_data << "],";
+    // 显式传递CF ID顺序，避免Python侧按数组下标误解为真实CF ID
+    json_data << "\"cf_ids\":[";
+    for (uint32_t i = 0; i < static_cast<uint32_t>(cf_ids.size()); ++i) {
+      if (i > 0) json_data << ",";
+      json_data << cf_ids[i];
+    }
+    json_data << "],";
+    
+    json_data << "\"total_ops\":" << total_ops << ",";
+    json_data << "\"task_id\":" << current_task_id_;
+    json_data << "}";
+    
+    std::string response;
+    Status worker_status = SendEmbeddedWorkerRequest(json_data.str(), &response);
+    if (worker_status.ok()) {
+      return ParseAllocationsFromResponse(response, allocations);
+    }
+    WriteManagerLog("常驻Python worker请求失败，回退到单次脚本调用: " + worker_status.ToString());
+    return RunEmbeddedPythonScript(json_data.str(), allocations);
+    
+  } catch (const std::exception& e) {
+    return Status::IOError("解析Python响应时发生异常: " + std::string(e.what()));
+  }
+}
+
+Status RLMAMLTManager::GetEmbeddedAllocationWithData(
+    const std::vector<uint32_t>& cf_ids,
+    const TaskCompletionData& data,
+    std::unordered_map<uint32_t, double>* allocations) {
+  try {
+    std::ostringstream json_data;
+    json_data << "{";
+    json_data << "\"state_dim\":" << embedded_state_dim_ << ",";
+    json_data << "\"action_dim\":" << embedded_action_dim_ << ",";
+    json_data << "\"throughput\":" << data.throughput << ",";
+    json_data << "\"latency\":" << data.latency_ms << ",";
+    json_data << "\"cf_operations\":[";
+    for (size_t i = 0; i < cf_ids.size(); ++i) {
+      if (i > 0) json_data << ",";
+      auto it = data.cf_operations.find(cf_ids[i]);
+      json_data << (it != data.cf_operations.end() ? it->second : 0ULL);
+    }
+    json_data << "],\"cf_inserts\":[";
+    for (size_t i = 0; i < cf_ids.size(); ++i) {
+      if (i > 0) json_data << ",";
+      auto it = data.cf_inserts.find(cf_ids[i]);
+      json_data << (it != data.cf_inserts.end() ? it->second : 0ULL);
+    }
+    json_data << "],\"cf_updates\":[";
+    for (size_t i = 0; i < cf_ids.size(); ++i) {
+      if (i > 0) json_data << ",";
+      auto it = data.cf_updates.find(cf_ids[i]);
+      json_data << (it != data.cf_updates.end() ? it->second : 0ULL);
+    }
+    json_data << "],\"cf_ids\":[";
+    for (size_t i = 0; i < cf_ids.size(); ++i) {
+      if (i > 0) json_data << ",";
+      json_data << cf_ids[i];
+    }
+    json_data << "],\"total_ops\":" << data.total_ops << ",\"task_id\":" << data.task_id << "}";
+    std::string response;
+    Status worker_status = SendEmbeddedWorkerRequest(json_data.str(), &response);
+    if (worker_status.ok()) {
+      return ParseAllocationsFromResponse(response, allocations);
+    }
+    WriteManagerLog("常驻Python worker请求失败，回退到单次脚本调用: " + worker_status.ToString());
+    return RunEmbeddedPythonScript(json_data.str(), allocations);
+  } catch (const std::exception& e) {
+    return Status::IOError("GetEmbeddedAllocationWithData 异常: " + std::string(e.what()));
+  }
+}
+
+void RLMAMLTManager::BackgroundAllocationWorkerThread(DB* db) {
+  WriteManagerLog("后台分配线程已启动");
+  std::vector<uint32_t> cf_ids;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto& p : cf_handles_) cf_ids.push_back(p.first);
+  }
+  std::sort(cf_ids.begin(), cf_ids.end());
+  if (cf_ids.empty()) {
+    WriteManagerLog("后台分配线程: 无 CF，退出");
+    return;
+  }
+  while (true) {
+    TaskCompletionData data;
+    {
+      std::unique_lock<std::mutex> lock(allocation_queue_mutex_);
+      allocation_cv_.wait(lock, [this] {
+        return stop_allocation_worker_.load() || !allocation_queue_.empty();
+      });
+      if (stop_allocation_worker_.load() && allocation_queue_.empty()) break;
+      if (allocation_queue_.empty()) continue;
+      data = std::move(allocation_queue_.front());
+      allocation_queue_.pop();
+    }
+    InitializeManagerLogFile();
+    const uint32_t tid = data.task_id;
+    WriteManagerLog("[副线程] 任务 " + std::to_string(tid) + " 模型训练/推理开始 (wall clock: " +
+                    FormatWallClockString() + ")");
+    auto train_t0 = std::chrono::high_resolution_clock::now();
+    std::unordered_map<uint32_t, double> allocations;
+    Status s = GetEmbeddedAllocationWithData(cf_ids, data, &allocations);
+    auto train_t1 = std::chrono::high_resolution_clock::now();
+    double train_sec = std::chrono::duration<double>(train_t1 - train_t0).count();
+    WriteManagerLog("[副线程] 任务 " + std::to_string(tid) + " 模型训练/推理完成 (wall clock: " +
+                    FormatWallClockString() + "), 耗时: " + std::to_string(train_sec) + " 秒");
+    if (!s.ok()) {
+      WriteManagerLog("后台分配线程 GetEmbeddedAllocationWithData 失败: " + s.ToString());
+      continue;
+    }
+    double total_ratio = 0.0;
+    for (const auto& p : allocations) total_ratio += p.second;
+    if (total_ratio > 0.0 && std::abs(total_ratio - 1.0) > 0.01) {
+      WriteManagerLog("分配比例总和不为1，进行归一化...");
+      for (auto& p : allocations) p.second /= total_ratio;
+      for (const auto& p : allocations) {
+        WriteManagerLog("归一化后 CF " + std::to_string(p.first) + " 分配比例: " +
+                        std::to_string(p.second));
+      }
+    }
+    LogEmbeddedAllocationDetails(tid, allocations);
+    WriteManagerLog("[副线程] 任务 " + std::to_string(tid) + " 应用内存分配开始 (wall clock: " +
+                    FormatWallClockString() + ")");
+    auto apply_t0 = std::chrono::high_resolution_clock::now();
+    s = ApplyAllocationsToDB(db, allocations, true);
+    auto apply_t1 = std::chrono::high_resolution_clock::now();
+    double apply_sec = std::chrono::duration<double>(apply_t1 - apply_t0).count();
+    WriteManagerLog("[副线程] 任务 " + std::to_string(tid) + " 应用内存分配完成 (wall clock: " +
+                    FormatWallClockString() + "), 耗时: " + std::to_string(apply_sec) + " 秒");
+    if (!s.ok()) {
+      WriteManagerLog("后台分配线程 ApplyAllocationsToDB 失败: " + s.ToString());
+    }
+  }
+  WriteManagerLog("后台分配线程已退出");
+}
+
+void RLMAMLTManager::StartBackgroundAllocationWorker(DB* db) {
+  if (!use_embedded_mode_) return;  // 仅嵌入模式使用后台分配线程
+  std::lock_guard<std::mutex> lock(allocation_queue_mutex_);
+  if (allocation_worker_thread_) return;
+  background_db_ = db;
+  stop_allocation_worker_.store(false);
+  Status worker_status = StartEmbeddedPythonWorker();
+  if (!worker_status.ok()) {
+    WriteManagerLog("启动常驻Python worker失败，将使用单次脚本回退: " + worker_status.ToString());
+  }
+  allocation_worker_thread_.reset(new std::thread(&RLMAMLTManager::BackgroundAllocationWorkerThread, this, db));
+  WriteManagerLog("已启动后台分配线程");
+}
+
+void RLMAMLTManager::StopBackgroundAllocationWorker() {
+  {
+    std::lock_guard<std::mutex> lock(allocation_queue_mutex_);
+    if (!allocation_worker_thread_) return;
+    stop_allocation_worker_.store(true);
+    allocation_cv_.notify_all();
+  }
+  if (allocation_worker_thread_ && allocation_worker_thread_->joinable()) {
+    allocation_worker_thread_->join();
+  }
+  allocation_worker_thread_.reset();
+  StopEmbeddedPythonWorker();
+  background_db_ = nullptr;
+  WriteManagerLog("已停止后台分配线程");
+}
+
+void RLMAMLTManager::SubmitTaskCompletionData(double throughput, double latency_ms) {
+  TaskCompletionData data;
+  data.throughput = throughput;
+  data.latency_ms = latency_ms;
+  data.task_id = current_task_id_;
+  data.total_ops = 0;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto& p : cf_operations_count_) {
+      uint32_t cf_id = p.first;
+      data.cf_operations[cf_id] = p.second;
+      data.total_ops += p.second;
+      auto it_ins = embedded_cf_inserts_.find(cf_id);
+      data.cf_inserts[cf_id] = (it_ins != embedded_cf_inserts_.end() ? it_ins->second : 0ULL);
+      auto it_upd = embedded_cf_updates_.find(cf_id);
+      data.cf_updates[cf_id] = (it_upd != embedded_cf_updates_.end() ? it_upd->second : 0ULL);
+    }
+    for (auto& p : cf_operations_count_) p.second = 0;
+    embedded_cf_inserts_.clear();
+    embedded_cf_updates_.clear();
+  }
+  {
+    std::lock_guard<std::mutex> lock(allocation_queue_mutex_);
+    allocation_queue_.push(std::move(data));
+    allocation_cv_.notify_one();
+  }
+}
+
+}  // namespace ROCKSDB_NAMESPACE 

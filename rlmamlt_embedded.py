@@ -56,11 +56,9 @@ TRAINING_CONFIG = {
 ADAPT_CONFIG = {
     "switch_boost_tasks": 60,           # 阶段切换后探索增强持续任务数
     "switch_l1_threshold": 0.30,        # 判定阶段切换的L1阈值（两棵树90/10切换时约1.6）
-    "noise_scale_normal": 0.70,         # 正常阶段探索噪声倍率（低于1可抑制0.5/0.5漂移）
-    "noise_scale_after_switch": 2.0,    # 切换后噪声放大倍数
-    "force_done_tasks_after_switch": 30, # 切换后前N个transition强制done=True，切断跨阶段bootstrap
-    "guided_mix_normal": 0.10,          # 正常阶段轻量引导（防漂移，不抢学习）
-    "guided_mix_after_switch": 0.75,    # 切换增强期动作引导强度：action=(1-a)*policy + a*write_ratio
+    "noise_scale_normal": 1.0,          # 正常阶段探索噪声倍率
+    "noise_scale_after_switch": 5.0,    # 切换后噪声放大倍数（需足够大以突破旧策略偏好）
+    "force_done_tasks_after_switch": 60, # 切换后前N个transition强制done=True，与boost窗口对齐
 }
 
 class FileLock:
@@ -440,7 +438,6 @@ class EmbeddedController:
         self.switch_done_remaining = 0
         self.tasks_since_switch = 10**9
         self.current_noise_scale_used = 1.0
-        self.current_guided_mix_used = 0.0
         self.last_task_switch_detected = False
         self.last_transition_done = False
         
@@ -450,7 +447,7 @@ class EmbeddedController:
         # 初始化DDPG模型
         if DDPG_AVAILABLE:
             try:
-                self.ddpg = DDPG(state_dim, action_dim, max_action=1.0)
+                self.ddpg = DDPG(state_dim, action_dim, max_action=1.0, floor_ratio=0.05)
                 # 尝试加载已有模型
                 self.persistence.load_model(self.ddpg, state_dim, action_dim)
                 # 无论模型是否加载成功，都尝试加载经验回放缓冲区，避免跨进程时经验池始终从空开始
@@ -534,29 +531,6 @@ class EmbeddedController:
                     current_state, noise_scale=self.current_noise_scale_used
                 )
 
-                # 动作引导混合：
-                # - 切换增强期：较强引导，快速翻转。
-                # - 正常期：轻量引导，仅用于抑制向0.5/0.5漂移。
-                if self.switch_boost_remaining > 0:
-                    mix_alpha = float(ADAPT_CONFIG.get("guided_mix_after_switch", 0.0))
-                else:
-                    mix_alpha = float(ADAPT_CONFIG.get("guided_mix_normal", 0.0))
-                mix_alpha = max(0.0, min(1.0, mix_alpha))
-                write_ratio = np.array(current_cf_operation_ratios, dtype=np.float64)
-                if write_ratio.size == self.cf_count and mix_alpha > 0.0:
-                    s = np.sum(write_ratio)
-                    if s > 0:
-                        write_ratio = write_ratio / s
-                    else:
-                        write_ratio = np.ones(self.cf_count, dtype=np.float64) / self.cf_count
-                    action = (1.0 - mix_alpha) * action + mix_alpha * write_ratio
-                    total = np.sum(action)
-                    if total > 0:
-                        action = action / total
-                    else:
-                        action = np.ones(self.cf_count, dtype=np.float64) / self.cf_count
-                self.current_guided_mix_used = mix_alpha
-                
                 # 转换为内存分配（保留两位小数）
                 allocations = {}
                 total_action = np.sum(action)
@@ -727,7 +701,7 @@ class EmbeddedController:
             "switch_boost_remaining": int(self.switch_boost_remaining),
             "switch_done_remaining": int(self.switch_done_remaining),
             "noise_scale_used": float(self.current_noise_scale_used),
-            "guided_mix_used": float(self.current_guided_mix_used),
+            "guided_mix_used": 0.0,
         }
         self.latest_learning_metrics = metric
         self.persistence.append_learning_metric(metric)
@@ -887,13 +861,21 @@ def run_worker_mode():
         try:
             data = json.loads(line)
             if isinstance(data, dict) and data.get("cmd") == "shutdown":
-                print(json.dumps({"status": "ok", "message": "shutdown"}), flush=True)
+                try:
+                    print(json.dumps({"status": "ok", "message": "shutdown"}), flush=True)
+                except BrokenPipeError:
+                    pass
                 break
             with FileLock(LOCK_FILE):
                 result = process_request(data)
             print(json.dumps(result), flush=True)
+        except BrokenPipeError:
+            break
         except Exception as e:
-            print(json.dumps({"status": "error", "message": str(e)}), flush=True)
+            try:
+                print(json.dumps({"status": "error", "message": str(e)}), flush=True)
+            except BrokenPipeError:
+                break
 
 def main():
     """主函数：支持单次调用和常驻worker模式"""
