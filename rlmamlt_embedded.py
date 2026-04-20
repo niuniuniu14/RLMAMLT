@@ -54,11 +54,12 @@ TRAINING_CONFIG = {
 
 # 自适应训练配置：用于阶段切换后的快速适应
 ADAPT_CONFIG = {
-    "switch_boost_tasks": 60,           # 阶段切换后探索增强持续任务数
+    "switch_boost_tasks": 30,           # 阶段切换后探索增强持续任务数
     "switch_l1_threshold": 0.30,        # 判定阶段切换的L1阈值（两棵树90/10切换时约1.6）
     "noise_scale_normal": 1.0,          # 正常阶段探索噪声倍率
-    "noise_scale_after_switch": 5.0,    # 切换后噪声放大倍数（需足够大以突破旧策略偏好）
-    "force_done_tasks_after_switch": 60, # 切换后前N个transition强制done=True，与boost窗口对齐
+    "noise_scale_after_switch": 2.0,    # 切换后噪声放大倍数（降低以提升探索样本质量）
+    "force_done_tasks_after_switch": 30, # 切换后前N个transition强制done=True，与boost窗口对齐
+    "max_allocation_step": 0.20,        # 每个task各CF分配比例最大变化步长，防止compaction风暴
 }
 
 class FileLock:
@@ -426,6 +427,9 @@ class EmbeddedController:
         self.cf_count = action_dim
         self.last_throughput = 0.0
         self.last_latency = 0.0
+        self.last_latency_p50 = 0.0
+        self.last_latency_p95 = 0.0
+        self.last_latency_p99 = 0.0
         self.cf_operation_counts = [0] * self.cf_count
         self.cf_insert_counts = [0] * self.cf_count
         self.cf_update_counts = [0] * self.cf_count
@@ -440,6 +444,7 @@ class EmbeddedController:
         self.current_noise_scale_used = 1.0
         self.last_task_switch_detected = False
         self.last_transition_done = False
+        self.last_applied_allocations = None  # 渐进过渡：上一次实际应用到DB的分配
         
         # 持久化管理器（根据 action_dim 创建不同的目录）
         self.persistence = PersistenceManager(action_dim=action_dim)
@@ -447,7 +452,7 @@ class EmbeddedController:
         # 初始化DDPG模型
         if DDPG_AVAILABLE:
             try:
-                self.ddpg = DDPG(state_dim, action_dim, max_action=1.0, floor_ratio=0.05)
+                self.ddpg = DDPG(state_dim, action_dim, max_action=1.0, floor_ratio=0.10)
                 # 尝试加载已有模型
                 self.persistence.load_model(self.ddpg, state_dim, action_dim)
                 # 无论模型是否加载成功，都尝试加载经验回放缓冲区，避免跨进程时经验池始终从空开始
@@ -464,8 +469,14 @@ class EmbeddedController:
         else:
             self.use_ddpg = False
     
-    def update_metrics(self, throughput, latency, cf_operations, cf_inserts, cf_updates, total_ops, task_id=0):
+    def update_metrics(self, throughput, latency, cf_operations, cf_inserts, cf_updates, total_ops, task_id=0,
+                        latency_p50=0.0, latency_p95=0.0, latency_p99=0.0):
         """更新指标并返回内存分配（支持训练）"""
+        # 保存延迟百分位数
+        self.last_latency_p50 = latency_p50
+        self.last_latency_p95 = latency_p95
+        self.last_latency_p99 = latency_p99
+
         # 保存当前指标
         current_metrics = {
             "throughput": throughput,
@@ -543,26 +554,31 @@ class EmbeddedController:
                     for i in range(self.cf_count):
                         allocations[str(i)] = ratio
                 
-                # 保存当前状态为"前一个状态"
-                self.persistence.save_previous_state(current_state, allocations, current_metrics)
-                self._record_learning_metrics(allocations, task_id)
-                
+                # 渐进过渡限制：避免分配骤变引发compaction风暴
+                applied = self._apply_gradual_transition(allocations)
+
+                # 保存实际应用的分配（经验池action-reward因果一致）
+                self.persistence.save_previous_state(current_state, applied, current_metrics)
+                self._record_learning_metrics(applied, task_id)
+
                 self._decay_switch_boost()
-                return allocations
-                
+                return applied
+
             except Exception as e:
                 print(f"警告: DDPG预测失败: {e}，使用简单策略", file=sys.stderr)
                 allocations = self._simple_allocation()
-                self.persistence.save_previous_state(current_state, allocations, current_metrics)
-                self._record_learning_metrics(allocations, task_id)
+                applied = self._apply_gradual_transition(allocations)
+                self.persistence.save_previous_state(current_state, applied, current_metrics)
+                self._record_learning_metrics(applied, task_id)
                 self._decay_switch_boost()
-                return allocations
+                return applied
         else:
             allocations = self._simple_allocation()
-            self.persistence.save_previous_state(current_state, allocations, current_metrics)
-            self._record_learning_metrics(allocations, task_id)
+            applied = self._apply_gradual_transition(allocations)
+            self.persistence.save_previous_state(current_state, applied, current_metrics)
+            self._record_learning_metrics(applied, task_id)
             self._decay_switch_boost()
-            return allocations
+            return applied
     
     def _should_train(self, task_id):
         """判断是否应该训练（基于任务ID）"""
@@ -630,6 +646,8 @@ class EmbeddedController:
                 self.switch_done_remaining = ADAPT_CONFIG["force_done_tasks_after_switch"]
                 self.tasks_since_switch = 0
                 if self.use_ddpg:
+                    self.ddpg.reset_networks()
+                    print(f"[RLMAMLT] 阶段切换：重置 actor/critic 网络 (phase_id={self.current_phase_id})", file=sys.stderr)
                     self.persistence.save_training_state(
                         self.ddpg.total_it,
                         current_phase_id=self.current_phase_id,
@@ -651,6 +669,29 @@ class EmbeddedController:
             self.switch_boost_remaining -= 1
         if self.tasks_since_switch < 10**9:
             self.tasks_since_switch += 1
+
+    def _apply_gradual_transition(self, allocations):
+        """限制每个task的分配变化步长，避免write_buffer骤变引发compaction风暴。
+        返回实际应用的分配（应存入经验池和日志）。"""
+        if self.last_applied_allocations is None:
+            self.last_applied_allocations = dict(allocations)
+            return allocations
+
+        max_step = ADAPT_CONFIG["max_allocation_step"]
+        applied = {}
+        for key in allocations:
+            prev = self.last_applied_allocations.get(key, allocations[key])
+            curr = allocations[key]
+            delta = max(-max_step, min(max_step, curr - prev))
+            applied[key] = prev + delta
+
+        # 归一化确保总和为1.0
+        total = sum(applied.values())
+        if total > 0:
+            applied = {k: round(v / total, 2) for k, v in applied.items()}
+
+        self.last_applied_allocations = dict(applied)
+        return applied
 
     def _get_write_ratios(self):
         """获取当前任务各CF写操作占比（归一化）"""
@@ -693,6 +734,9 @@ class EmbeddedController:
             "allocations": [round(float(v), 6) for v in alloc.tolist()],
             "throughput": float(self.last_throughput),
             "latency": float(self.last_latency),
+            "latency_p50": float(self.last_latency_p50),
+            "latency_p95": float(self.last_latency_p95),
+            "latency_p99": float(self.last_latency_p99),
             "replay_buffer_size": int(self.ddpg.replay_buffer.size) if self.use_ddpg else 0,
             "phase_buffer_size": int(self.ddpg.replay_buffer.get_phase_count(self.current_phase_id)) if self.use_ddpg else 0,
             "total_training_iterations": int(self.ddpg.total_it) if self.use_ddpg else 0,
@@ -840,10 +884,14 @@ def process_request(data):
     cf_updates = _map_request_array_to_dense(cf_updates_raw, cf_ids, action_dim)
     total_ops = data.get('total_ops', 0)
     task_id = data.get('task_id', 0)
+    latency_p50 = data.get('latency_p50', 0.0)
+    latency_p95 = data.get('latency_p95', 0.0)
+    latency_p99 = data.get('latency_p99', 0.0)
 
     controller = get_controller(state_dim, action_dim)
     allocations_dense = controller.update_metrics(
-        throughput, latency, cf_operations, cf_inserts, cf_updates, total_ops, task_id
+        throughput, latency, cf_operations, cf_inserts, cf_updates, total_ops, task_id,
+        latency_p50=latency_p50, latency_p95=latency_p95, latency_p99=latency_p99
     )
     allocations = _map_dense_allocations_to_cf_ids(allocations_dense, cf_ids, action_dim)
     return {

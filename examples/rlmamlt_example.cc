@@ -1,6 +1,8 @@
 #include <iostream>
 #include <string>
-#include <deque>
+#include <vector>
+#include <algorithm>
+#include <random>
 #include <thread>
 #include <chrono>
 #include <fstream>
@@ -75,19 +77,27 @@ int main(int argc, char** argv) {
   // 设置数据库选项
   Options options;
   options.create_if_missing = true;
-  options.error_if_exists = false;
-  
-  // 设置总写缓冲区大小为128MB
-  options.write_buffer_size = static_cast<uint64_t>(128) * 1024 * 1024;  // 128MB
-  options.max_write_buffer_number = 3;
-  options.min_write_buffer_number_to_merge = 1;
+  options.create_missing_column_families = true;
+  options.max_background_jobs = 4;
+  options.max_subcompactions = 2;
+  options.use_direct_reads = true;
+  options.use_direct_io_for_flush_and_compaction = true;
   //options.max_open_files = 100000;  // 限制最大打开文件数，避免"Too many open files"错误（支持40亿操作数）
-  
+
   // 设置列族选项
+  static constexpr size_t DB_WRITE_BUFFER_SIZE = 128ULL * 1024 * 1024; // 128MB
+  size_t write_buffer_size_per_cf = DB_WRITE_BUFFER_SIZE / num_trees;
   ColumnFamilyOptions cf_options;
-  cf_options.write_buffer_size = static_cast<uint64_t>(32) * 1024 * 1024;  // 2MB（最小分配粒度）
+  cf_options.write_buffer_size = write_buffer_size_per_cf;
   cf_options.max_write_buffer_number = 3;
   cf_options.min_write_buffer_number_to_merge = 1;
+  cf_options.target_file_size_base = write_buffer_size_per_cf;
+  cf_options.max_bytes_for_level_base = write_buffer_size_per_cf * 4;
+  cf_options.level0_file_num_compaction_trigger = 4;
+  cf_options.level0_slowdown_writes_trigger = 20;
+  cf_options.level0_stop_writes_trigger = 36;
+  cf_options.compression = rocksdb::kNoCompression;
+  cf_options.compaction_style = rocksdb::kCompactionStyleLevel;
   
   // 创建列族描述符
   std::vector<ColumnFamilyDescriptor> column_families;
@@ -97,48 +107,17 @@ int main(int argc, char** argv) {
     column_families.push_back(ColumnFamilyDescriptor(cf_name, cf_options));
   }
   
+  // 清除旧数据库，保证每次从空DB开始
+  DestroyDB(db_path, options);
+
   // 打开数据库
   DB* db;
   std::vector<ColumnFamilyHandle*> handles;
   Status s = DB::Open(options, db_path, column_families, &handles, &db);
-  
+
   if (!s.ok()) {
-    // 如果数据库打开失败，尝试删除旧数据库并重新创建
-    if (s.IsInvalidArgument()) {
-      std::cout << "删除旧的数据库目录..." << std::endl;
-      DestroyDB(db_path, options);
-      
-      // 重新创建数据库和所有列族
-      s = DB::Open(options, db_path, &db);
-      if (!s.ok()) {
-        std::cerr << "无法创建新数据库: " << s.ToString() << std::endl;
-        return 1;
-      }
-      
-      // 创建所有列族
-      for (int i = 1; i < num_trees; ++i) {
-        std::string cf_name = "tree_" + std::to_string(i);
-        ColumnFamilyHandle* cf_handle;
-        s = db->CreateColumnFamily(ColumnFamilyOptions(), cf_name, &cf_handle);
-        if (!s.ok()) {
-          std::cerr << "无法创建列族 " << cf_name << ": " << s.ToString() << std::endl;
-          delete db;
-          return 1;
-        }
-        delete cf_handle;
-      }
-      
-      // 关闭数据库
-      delete db;
-      
-      // 重新打开数据库，这次包含所有列族
-      s = DB::Open(options, db_path, column_families, &handles, &db);
-    }
-    
-    if (!s.ok()) {
-      std::cerr << "无法打开数据库: " << s.ToString() << std::endl;
-      return 1;
-    }
+    std::cerr << "无法打开数据库: " << s.ToString() << std::endl;
+    return 1;
   }
   
   // 手动注册所有Column Family到RLMAMLT管理器
@@ -206,10 +185,6 @@ int main(int argc, char** argv) {
   int64_t stage_size = total_ops / 10;  // 每个阶段的操作数
   int64_t num_tasks = total_ops / task_size;  // 计算总任务数
   
-  // 限制keys_per_cf的内存增长：每个CF最多保留10000个key（FIFO策略）
-  // 这样可以避免在40亿操作数时内存无限增长
-  static constexpr size_t MAX_KEYS_PER_CF = 100000;
-  
   auto start_time = std::chrono::high_resolution_clock::now();
   
   // 定义10个阶段的insert/update比例：所有阶段都是50%-50%的insert和update操作
@@ -227,7 +202,11 @@ int main(int argc, char** argv) {
   };
   
   // 用于记录每个CF的key
-  std::vector<std::deque<std::string>> keys_per_cf(num_trees);
+  std::vector<std::vector<std::string>> keys_per_cf(num_trees);
+
+  // 随机数生成器
+  std::mt19937 rng(std::random_device{}());
+  std::uniform_real_distribution<double> uniform_dist(0.0, 1.0);
   
   // 工作负载变化检测相关变量
   struct WorkloadState {
@@ -405,31 +384,30 @@ int main(int argc, char** argv) {
     // 任务开始时间
     auto task_start_time = std::chrono::high_resolution_clock::now();
     task_ops = 0;
-    
+
     // 记录各CF的操作计数
     std::vector<int64_t> cf_operation_counts(num_trees, 0);
-    
+
+    // 获取当前阶段
+    current_stage = static_cast<int>(ops_completed / stage_size);
+    if (current_stage >= 10) current_stage = 9;
+    double update_ratio = stage_ratios[current_stage].second;
+
+    // 获取自适应CF分布（每task计算一次）
+    std::vector<double> cf_distribution = get_adaptive_cf_distribution();
+
     // 执行任务
     double total_latency = 0.0;  // 累计延迟
     int measured_ops = 0;        // 已测量的操作数
-    
+    std::vector<double> latency_samples;  // 收集每次采样的延迟（微秒）
+    latency_samples.reserve(task_size / 10 + 1);
+
     for (int64_t j = 0; j < task_size; ++j) {
-      // 更新当前阶段
-      current_stage = static_cast<int>(ops_completed / stage_size);
-      if (current_stage >= 10) current_stage = 9;
-      
-      // 获取当前阶段的insert/update比例
-      double insert_ratio = stage_ratios[current_stage].first;
-      double update_ratio = stage_ratios[current_stage].second;
-      
-      // 获取自适应CF分布
-      std::vector<double> cf_distribution = get_adaptive_cf_distribution();
-      
       // 选择Column Family
-      double random_val = static_cast<double>(rand()) / RAND_MAX;
+      double random_val = uniform_dist(rng);
       double cumulative = 0.0;
       int cf_idx = 0;
-      
+
       for (int k = 0; k < num_trees; ++k) {
         cumulative += cf_distribution[k];
         if (random_val < cumulative) {
@@ -437,94 +415,55 @@ int main(int argc, char** argv) {
           break;
         }
       }
-      
+
       ColumnFamilyHandle* cf_handle = (cf_idx == 0) ? db->DefaultColumnFamily() : handles[cf_idx - 1];
-      
-      // 生成key
-      std::string cf_name = (cf_idx == 0) ? "default" : "tree_" + std::to_string(cf_idx);
-      std::string key;
-      
+
       // 决定操作类型
-      bool is_update = (rand() / static_cast<double>(RAND_MAX)) < update_ratio && !keys_per_cf[cf_idx].empty();
-      
-      if (is_update && !keys_per_cf[cf_idx].empty()) {
-        // 执行UPDATE操作
-        int key_idx = rand() % keys_per_cf[cf_idx].size();
-        key = keys_per_cf[cf_idx][key_idx];
-        
-        // 生成value
-        std::string value(100, 'v');
-        for (int l = 0; l < 100; ++l) {
-          value[l] = 'a' + (rand() % 26);
-        }
-        
-        // 写入数据库（每10个操作测量一次延迟，提高采样频率以更准确反映延迟信息）
-        if (j % 10 == 0) {
-          auto op_start = std::chrono::high_resolution_clock::now();
-          s = db->Put(WriteOptions(), cf_handle, key, value);
-          auto op_end = std::chrono::high_resolution_clock::now();
-          
-          // 计算单个操作的延迟（微秒）
-          auto op_duration = std::chrono::duration_cast<std::chrono::microseconds>(
-              op_end - op_start).count();
-          total_latency += op_duration;
-          measured_ops++;
-        } else {
-          s = db->Put(WriteOptions(), cf_handle, key, value);
-        }
-        
-        // 移除频繁的操作报告以提高性能
-        // WriteBatch batch;
-        // batch.Put(cf_handle, key, value);
-        // ProcessWriteBatchWithRLMAMLT(&batch, WriteOptions());
+      bool is_update = uniform_dist(rng) < update_ratio && !keys_per_cf[cf_idx].empty();
+
+      std::string key;
+      if (is_update) {
+        // UPDATE操作
+        std::uniform_int_distribution<int> key_dist(0, keys_per_cf[cf_idx].size() - 1);
+        key = keys_per_cf[cf_idx][key_dist(rng)];
       } else {
-        // 执行INSERT操作
-        key = cf_name + ":key:" + std::to_string(rand() % 1000000000);
+        // INSERT操作
+        key = "tree_" + std::to_string(cf_idx) + ":key:" + std::to_string(rng() % 1000000000);
         keys_per_cf[cf_idx].push_back(key);
-        
-        // FIFO策略：限制每个CF最多保留MAX_KEYS_PER_CF个key，避免内存无限增长
-        if (keys_per_cf[cf_idx].size() > MAX_KEYS_PER_CF) {
-          keys_per_cf[cf_idx].pop_front();
-        }
-        
-        // 生成value
-        std::string value(100, 'v');
-        for (int l = 0; l < 100; ++l) {
-          value[l] = 'a' + (rand() % 26);
-        }
-        
-        // 写入数据库（每10个操作测量一次延迟，提高采样频率以更准确反映延迟信息）
-        if (j % 10 == 0) {
-          auto op_start = std::chrono::high_resolution_clock::now();
-          s = db->Put(WriteOptions(), cf_handle, key, value);
-          auto op_end = std::chrono::high_resolution_clock::now();
-          
-          // 计算单个操作的延迟（微秒）
-          auto op_duration = std::chrono::duration_cast<std::chrono::microseconds>(
-              op_end - op_start).count();
-          total_latency += op_duration;
-          measured_ops++;
-        } else {
-          s = db->Put(WriteOptions(), cf_handle, key, value);
-        }
-        
-        // 移除频繁的操作报告以提高性能
-        // WriteBatch batch;
-        // batch.Put(cf_handle, key, value);
-        // ProcessWriteBatchWithRLMAMLT(&batch, WriteOptions());
       }
-      
+
+      // 生成value
+      std::string value(100, 'v');
+      for (int l = 0; l < 100; ++l) {
+        value[l] = 'a' + (rng() % 26);
+      }
+
+      // 写入数据库（每10个操作测量一次延迟）
+      if (j % 10 == 0) {
+        auto op_start = std::chrono::high_resolution_clock::now();
+        s = db->Put(WriteOptions(), cf_handle, key, value);
+        auto op_end = std::chrono::high_resolution_clock::now();
+
+        auto op_duration = std::chrono::duration_cast<std::chrono::microseconds>(
+            op_end - op_start).count();
+        total_latency += op_duration;
+        latency_samples.push_back(static_cast<double>(op_duration));
+        measured_ops++;
+      } else {
+        s = db->Put(WriteOptions(), cf_handle, key, value);
+      }
+
       if (!s.ok()) {
         std::cerr << "写入失败: " << s.ToString() << std::endl;
         break;
       }
-      
+
       // 报告操作类型
       if (task_manager) {
         std::string operation_type = is_update ? "update" : "insert";
         task_manager->ReportOperation(operation_type, cf_idx);
       }
-      
+
       // 更新操作计数
       cf_operation_counts[cf_idx]++;
       ops_completed++;
@@ -545,14 +484,29 @@ int main(int argc, char** argv) {
     // 计算真实的平均操作延迟（基于采样测量），保留更高精度
     double task_latency_us = (measured_ops > 0) ? (total_latency / measured_ops) : 0.0;
     double task_latency_ms = task_latency_us / 1000.0;
-    
+
+    // 计算延迟百分位数（微秒）
+    double latency_p50_us = 0.0, latency_p95_us = 0.0, latency_p99_us = 0.0;
+    if (!latency_samples.empty()) {
+      std::sort(latency_samples.begin(), latency_samples.end());
+      size_t n = latency_samples.size();
+      latency_p50_us = latency_samples[n * 50 / 100];
+      latency_p95_us = latency_samples[n * 95 / 100];
+      latency_p99_us = latency_samples[std::min(n * 99 / 100, n - 1)];
+    }
+    double latency_p50_ms = latency_p50_us / 1000.0;
+    double latency_p95_ms = latency_p95_us / 1000.0;
+    double latency_p99_ms = latency_p99_us / 1000.0;
+
     // 获取当前CF分布用于写入文件
     std::vector<double> current_cf_distribution = get_adaptive_cf_distribution();
     
     // 写入性能指标到文件
     if (metrics_out.is_open()) {
-      metrics_out << (i + 1) << " | " << task_throughput << " | " << std::fixed << std::setprecision(2) << task_latency_us 
-                  << " | " << measured_ops << " | [";
+      metrics_out << (i + 1) << " | " << task_throughput << " | " << std::fixed << std::setprecision(2) << task_latency_us
+                  << " | " << measured_ops
+                  << " | P50=" << std::setprecision(2) << latency_p50_us << " P95=" << latency_p95_us << " P99=" << latency_p99_us << " us"
+                  << " | [";
       for (int k = 0; k < num_trees; ++k) {
         metrics_out << "CF" << k << ":" << (current_cf_distribution[k] * 100) << "%";
         if (k < num_trees - 1) metrics_out << ", ";
@@ -572,9 +526,10 @@ int main(int argc, char** argv) {
       double avg_throughput = batch_total_throughput / batch_count;
       double avg_latency = batch_total_latency / batch_count;
       
-      std::cout << "任务 " << (i + 1) << " 延迟采样: 测量了 " << measured_ops 
-                << "/" << task_ops << " 个操作, 平均延迟=" << std::fixed << std::setprecision(4) << task_latency_ms 
-                << " ms (" << std::setprecision(2) << task_latency_us << " us)" << std::endl;
+      std::cout << "任务 " << (i + 1) << " 延迟采样: 测量了 " << measured_ops
+                << "/" << task_ops << " 个操作, 平均延迟=" << std::fixed << std::setprecision(4) << task_latency_ms
+                << " ms, P50=" << std::setprecision(2) << latency_p50_us
+                << " P95=" << latency_p95_us << " P99=" << latency_p99_us << " us" << std::endl;
       std::cout << "  吞吐量=" << task_throughput << " ops/s" << std::endl;
       
       // 输出批次平均性能
@@ -608,7 +563,8 @@ int main(int argc, char** argv) {
         if (use_embedded_with_background_worker) {
           task_manager->LogEmbeddedMainThreadWriteEnd(static_cast<uint32_t>(i + 1), task_duration);
           // 嵌入模式：仅提交数据给后台线程（低延迟），主线程不阻塞
-          task_manager->SubmitTaskCompletionData(task_throughput, task_latency_ms);
+          task_manager->SubmitTaskCompletionData(task_throughput, task_latency_ms,
+                                                  latency_p50_ms, latency_p95_ms, latency_p99_ms);
         } else {
           task_manager->NotifyTaskComplete();
           Status alloc_status = task_manager->UpdateMemoryAllocation(db);
@@ -656,7 +612,6 @@ int main(int argc, char** argv) {
   
   // 清理
   for (auto* handle : handles) {
-    db->DropColumnFamily(handle);
     delete handle;
   }
   

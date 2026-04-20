@@ -3,6 +3,7 @@
 #include <string>
 #include <chrono>
 #include <random>
+#include <algorithm>
 #include <thread>
 #include <cstdlib>
 #include <fstream>
@@ -105,7 +106,7 @@ public:
   }
   
   // 生成自适应CF分布（使用统一配置）
-  std::vector<double> GetAdaptiveCFDistribution(int ops_completed, int total_ops,
+  std::vector<double> GetAdaptiveCFDistribution(int64_t ops_completed, int64_t total_ops,
                                                  const ROCKSDB_NAMESPACE::WorkloadConfig& config) {
     double progress = static_cast<double>(ops_completed) / total_ops;
     return config.GetDistribution(progress);
@@ -159,16 +160,16 @@ public:
 
 int main(int argc, char* argv[]) {
   // 解析命令行参数
-  int total_ops = 1000000;
-  int task_size = 50000;
+  int64_t total_ops = 1000000;
+  int64_t task_size = 50000;
   int num_trees = 10;
-  
+
   for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
     if (arg == "--total_ops" && i + 1 < argc) {
-      total_ops = std::stoi(argv[++i]);
+      total_ops = std::stoll(argv[++i]);
     } else if (arg == "--task_size" && i + 1 < argc) {
-      task_size = std::stoi(argv[++i]);
+      task_size = std::stoll(argv[++i]);
     } else if (arg == "--num_trees" && i + 1 < argc) {
       num_trees = std::stoi(argv[++i]);
     }
@@ -204,47 +205,16 @@ int main(int argc, char* argv[]) {
     cf_descriptors.emplace_back(cf_name, memory_allocator.GetColumnFamilyOptions(i));
   }
   
+  // 清除旧数据库，保证每次从空DB开始
+  rocksdb::DestroyDB("/tmp/equal_rocksdb", options);
+
   // 打开数据库
   std::vector<rocksdb::ColumnFamilyHandle*> handles;
   rocksdb::Status s = rocksdb::DB::Open(options, "/tmp/equal_rocksdb", cf_descriptors, &handles, &db);
-  
+
   if (!s.ok()) {
-    // 如果数据库打开失败，可能是列族数量不匹配，尝试删除旧数据库并重新创建
-    if (s.IsInvalidArgument()) {
-      std::cout << "检测到列族数量不匹配，删除旧的数据库目录..." << std::endl;
-      rocksdb::DestroyDB("/tmp/equal_rocksdb", options);
-      
-      // 重新创建数据库和所有列族
-      s = rocksdb::DB::Open(options, "/tmp/equal_rocksdb", &db);
-      if (!s.ok()) {
-        std::cerr << "无法创建新数据库: " << s.ToString() << std::endl;
-        return 1;
-      }
-      
-      // 创建所有列族
-      for (int i = 1; i < num_trees; ++i) {
-        std::string cf_name = "tree_" + std::to_string(i);
-        rocksdb::ColumnFamilyHandle* cf_handle;
-        s = db->CreateColumnFamily(memory_allocator.GetColumnFamilyOptions(i), cf_name, &cf_handle);
-        if (!s.ok()) {
-          std::cerr << "无法创建列族 " << cf_name << ": " << s.ToString() << std::endl;
-          delete db;
-          return 1;
-        }
-        delete cf_handle;
-      }
-      
-      // 关闭数据库
-      delete db;
-      
-      // 重新打开数据库，这次包含所有列族
-      s = rocksdb::DB::Open(options, "/tmp/equal_rocksdb", cf_descriptors, &handles, &db);
-    }
-    
-    if (!s.ok()) {
-      std::cerr << "打开数据库失败: " << s.ToString() << std::endl;
-      return 1;
-    }
+    std::cerr << "打开数据库失败: " << s.ToString() << std::endl;
+    return 1;
   }
   
   std::cout << "数据库打开成功" << std::endl;
@@ -311,8 +281,8 @@ int main(int argc, char* argv[]) {
   
   // 执行测试
   auto start_time = std::chrono::high_resolution_clock::now();
-  int ops_completed = 0;
-  int num_tasks = total_ops / task_size;
+  int64_t ops_completed = 0;
+  int64_t num_tasks = total_ops / task_size;
   
   // 阶段切换检测
   static int last_stage = -1;
@@ -326,60 +296,63 @@ int main(int argc, char* argv[]) {
   std::cout << "开始执行测试..." << std::endl;
   std::cout << "性能指标将保存到: " << metrics_file << std::endl;
   
-  for (int i = 0; i < num_tasks; ++i) {
+  for (int64_t i = 0; i < num_tasks; ++i) {
     auto task_start_time = std::chrono::high_resolution_clock::now();
-    
+
     // 获取当前阶段
     int current_stage = ops_completed / (total_ops / 10);
     if (current_stage >= 10) current_stage = 9;
-    
+
     // 获取CF分布（使用统一配置）
     std::vector<double> cf_distribution = workload_gen.GetAdaptiveCFDistribution(
         ops_completed, total_ops, workload_config);
-    
+
     // 阶段切换日志输出
     double progress = static_cast<double>(ops_completed) / total_ops;
     int workload_stage = workload_config.GetCurrentStage(progress);
-    if (workload_stage != last_stage && workload_stage >= 0 && 
+    if (workload_stage != last_stage && workload_stage >= 0 &&
         workload_stage < static_cast<int>(workload_config.stages.size())) {
       std::cout << "=== " << workload_config.stages[workload_stage].description << " ===" << std::endl;
       last_stage = workload_stage;
     }
-    
+
     // 执行任务
-    int task_ops = 0;
+    int64_t task_ops = 0;
     double total_latency = 0.0;
     int measured_ops = 0;
-    
-    for (int j = 0; j < task_size; ++j) {
-      // 每10个操作测量一次延迟（提高采样频率以更准确反映延迟信息）
+    std::vector<double> latency_samples;
+    latency_samples.reserve(task_size / 10 + 1);
+
+    for (int64_t j = 0; j < task_size; ++j) {
+      // 每10个操作测量一次延迟
       if (j % 10 == 0) {
         auto op_start = std::chrono::high_resolution_clock::now();
         s = workload_gen.ExecuteOperation(db, handles, cf_distribution, stage_ratios[current_stage].second);
         auto op_end = std::chrono::high_resolution_clock::now();
-        
+
         auto op_duration = std::chrono::duration_cast<std::chrono::microseconds>(
             op_end - op_start).count();
         total_latency += op_duration;
+        latency_samples.push_back(static_cast<double>(op_duration));
         measured_ops++;
       } else {
         s = workload_gen.ExecuteOperation(db, handles, cf_distribution, stage_ratios[current_stage].second);
       }
-      
+
       if (!s.ok()) {
         std::cerr << "操作失败: " << s.ToString() << std::endl;
         break;
       }
-      
+
       task_ops++;
       ops_completed++;
-      
+
       // 打印进度
-      if (ops_completed % 100000 == 0) {
+      if (ops_completed % 1000000 == 0) {
         std::cout << "已完成 " << ops_completed << "/" << total_ops << " 操作" << std::endl;
       }
     }
-    
+
     // 计算任务性能指标
     auto task_end_time = std::chrono::high_resolution_clock::now();
     auto task_duration = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -388,19 +361,31 @@ int main(int argc, char* argv[]) {
     // 计算平均延迟（微秒），保留更高精度
     double task_latency_us = (measured_ops > 0) ? (total_latency / measured_ops) : 0.0;
     double task_latency_ms = task_latency_us / 1000.0;
-    
+
+    // 计算延迟百分位数（微秒）
+    double latency_p50_us = 0.0, latency_p95_us = 0.0, latency_p99_us = 0.0;
+    if (!latency_samples.empty()) {
+      std::sort(latency_samples.begin(), latency_samples.end());
+      size_t n = latency_samples.size();
+      latency_p50_us = latency_samples[n * 50 / 100];
+      latency_p95_us = latency_samples[n * 95 / 100];
+      latency_p99_us = latency_samples[std::min(n * 99 / 100, n - 1)];
+    }
+
     // 写入性能指标到文件
     if (metrics_out.is_open()) {
-      metrics_out << (i + 1) << " | " << task_throughput << " | " << std::fixed << std::setprecision(2) << task_latency_us 
-                  << " | " << measured_ops << " | [";
+      metrics_out << (i + 1) << " | " << task_throughput << " | " << std::fixed << std::setprecision(2) << task_latency_us
+                  << " | " << measured_ops
+                  << " | P50=" << std::setprecision(2) << latency_p50_us << " P95=" << latency_p95_us << " P99=" << latency_p99_us << " us"
+                  << " | [";
       for (int k = 0; k < num_trees; ++k) {
         metrics_out << "CF" << k << ":" << (cf_distribution[k] * 100) << "%";
         if (k < num_trees - 1) metrics_out << ", ";
       }
       metrics_out << "]" << std::endl;
-      metrics_out.flush();  // 确保立即写入
+      metrics_out.flush();
     }
-    
+
     // 累计用于计算平均性能
     batch_total_throughput += task_throughput;
     batch_total_latency += task_latency_ms;  // 使用毫秒单位进行累计

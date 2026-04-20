@@ -980,7 +980,10 @@ Status RLMAMLTManager::GetEmbeddedAllocationWithData(
       if (i > 0) json_data << ",";
       json_data << cf_ids[i];
     }
-    json_data << "],\"total_ops\":" << data.total_ops << ",\"task_id\":" << data.task_id << "}";
+    json_data << "],\"total_ops\":" << data.total_ops << ",\"task_id\":" << data.task_id
+              << ",\"latency_p50\":" << data.latency_p50_ms
+              << ",\"latency_p95\":" << data.latency_p95_ms
+              << ",\"latency_p99\":" << data.latency_p99_ms << "}";
     std::string response;
     Status worker_status = SendEmbeddedWorkerRequest(json_data.str(), &response);
     if (worker_status.ok()) {
@@ -1088,10 +1091,16 @@ void RLMAMLTManager::StopBackgroundAllocationWorker() {
   WriteManagerLog("已停止后台分配线程");
 }
 
-void RLMAMLTManager::SubmitTaskCompletionData(double throughput, double latency_ms) {
+void RLMAMLTManager::SubmitTaskCompletionData(double throughput, double latency_ms,
+                                              double latency_p50_ms,
+                                              double latency_p95_ms,
+                                              double latency_p99_ms) {
   TaskCompletionData data;
   data.throughput = throughput;
   data.latency_ms = latency_ms;
+  data.latency_p50_ms = latency_p50_ms;
+  data.latency_p95_ms = latency_p95_ms;
+  data.latency_p99_ms = latency_p99_ms;
   data.task_id = current_task_id_;
   data.total_ops = 0;
   {

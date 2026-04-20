@@ -19,6 +19,9 @@ namespace ROCKSDB_NAMESPACE {
 struct TaskCompletionData {
   double throughput = 0.0;
   double latency_ms = 0.0;
+  double latency_p50_ms = 0.0;
+  double latency_p95_ms = 0.0;
+  double latency_p99_ms = 0.0;
   uint64_t total_ops = 0;
   uint32_t task_id = 0;
   std::unordered_map<uint32_t, uint64_t> cf_operations;
@@ -122,7 +125,10 @@ class RLMAMLTManager {
   // 主线程仅做数据库写入，任务结束后通过 SubmitTaskCompletionData 提交数据，不阻塞
   void StartBackgroundAllocationWorker(DB* db);
   void StopBackgroundAllocationWorker();
-  void SubmitTaskCompletionData(double throughput, double latency_ms);
+  void SubmitTaskCompletionData(double throughput, double latency_ms,
+                                double latency_p50_ms = 0.0,
+                                double latency_p95_ms = 0.0,
+                                double latency_p99_ms = 0.0);
   // 嵌入模式+后台分配：将主线程每个任务的数据写入起止时间写入管理器日志（与副线程训练日志对照）
   void LogEmbeddedMainThreadWriteStart(uint32_t task_id);
   void LogEmbeddedMainThreadWriteEnd(uint32_t task_id, double write_elapsed_sec);

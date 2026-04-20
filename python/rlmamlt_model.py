@@ -331,6 +331,17 @@ class DDPG:
         self.actor_optimizer.load_state_dict(torch.load(filename + "_actor_optimizer"))
         self.actor_target = copy.deepcopy(self.actor)
         
+    def reset_networks(self):
+        """重置 actor 和 critic 网络权重，用于阶段切换时消除旧阶段的惯性。
+        保留 replay_buffer 和 total_it 计数不变。"""
+        self.actor = Actor(self.state_dim, self.action_dim, self.max_action).to(self.device)
+        self.actor_target = copy.deepcopy(self.actor)
+        self.actor_optimizer = torch.optim.Adam(self.actor.parameters(), lr=3e-4)
+
+        self.critic = Critic(self.state_dim, self.action_dim).to(self.device)
+        self.critic_target = copy.deepcopy(self.critic)
+        self.critic_optimizer = torch.optim.Adam(self.critic.parameters(), lr=3e-4)
+
     def add_experience(self, state, action, next_state, reward, done, phase_id=0):
         """
         添加经验到回放缓冲区
