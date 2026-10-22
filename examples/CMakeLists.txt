@@ -49,34 +49,99 @@ add_executable(rlmamlt_example
   ../utilities/rlmamlt/rlmamlt_hook.cc
   ../utilities/rlmamlt/rlmamlt_manager.cc
   ../utilities/rlmamlt/rlmamlt_client.cc
-  ../utilities/rlmamlt//workload_config.cc)
-target_link_libraries(rlmamlt_example
-  ${ROCKSDB_LIB})
-  
-add_executable(baseline_memory_allocation_example
-  baseline_memory_allocation_example.cc
   ../utilities/rlmamlt//workload_config.cc
-  ../utilities/rlmamlt//workload_config.cc)
-target_link_libraries(baseline_memory_allocation_example
-  ${ROCKSDB_LIB})
-  
+  ../utilities/rlmamlt/preload_workload.cc)
+target_link_libraries(rlmamlt_example
+  ${ROCKSDB_LIB}
+  -L/usr/lib/x86_64-linux-gnu
+  -Wl,-rpath-link,/usr/lib/x86_64-linux-gnu
+  gflags)
+
+add_executable(rocksdb_default_memory_allocation_example
+  rocksdb_default_memory_allocation_example.cc
+  ../utilities/rlmamlt//workload_config.cc
+  ../utilities/rlmamlt/preload_workload.cc)
+target_link_libraries(rocksdb_default_memory_allocation_example
+  ${ROCKSDB_LIB}
+  -L/usr/lib/x86_64-linux-gnu
+  -Wl,-rpath-link,/usr/lib/x86_64-linux-gnu
+  gflags)
+
 add_executable(equal_memory_allocation_example
   equal_memory_allocation_example.cc
-  ../utilities/rlmamlt//workload_config.cc)
+  ../utilities/rlmamlt//workload_config.cc
+  ../utilities/rlmamlt/preload_workload.cc)
 target_link_libraries(equal_memory_allocation_example
-  ${ROCKSDB_LIB})
+  ${ROCKSDB_LIB}
+  -L/usr/lib/x86_64-linux-gnu
+  -Wl,-rpath-link,/usr/lib/x86_64-linux-gnu
+  gflags)
 
 add_executable(bayesian_memory_allocation_example
   bayesian_memory_allocation_example.cc
-  ../utilities/rlmamlt//workload_config.cc)
+  ../utilities/rlmamlt//workload_config.cc
+  ../utilities/rlmamlt/preload_workload.cc)
 target_link_libraries(bayesian_memory_allocation_example
-  ${ROCKSDB_LIB})
+  ${ROCKSDB_LIB}
+  -L/usr/lib/x86_64-linux-gnu
+  -Wl,-rpath-link,/usr/lib/x86_64-linux-gnu
+  gflags)
 
 add_executable(rule_based_memory_allocation_example
   rule_based_memory_allocation_example.cc
-  ../utilities/rlmamlt//workload_config.cc)
+  ../utilities/rlmamlt//workload_config.cc
+  ../utilities/rlmamlt/preload_workload.cc)
 target_link_libraries(rule_based_memory_allocation_example
-  ${ROCKSDB_LIB})
+  ${ROCKSDB_LIB}
+  -L/usr/lib/x86_64-linux-gnu
+  -Wl,-rpath-link,/usr/lib/x86_64-linux-gnu
+  gflags)
+
+add_executable(priority_resource_allocation_example
+  priority_resource_allocation_example.cc
+  ../utilities/rlmamlt/priority_backend.cc
+  ../utilities/rlmamlt//workload_config.cc
+  ../utilities/rlmamlt/preload_workload.cc)
+target_link_libraries(priority_resource_allocation_example
+  ${ROCKSDB_LIB}
+  -L/usr/lib/x86_64-linux-gnu
+  -Wl,-rpath-link,/usr/lib/x86_64-linux-gnu
+  gflags)
+
+add_executable(bayesian_priority_memory_allocation_example
+  bayesian_priority_memory_allocation_example.cc
+  ../utilities/rlmamlt/priority_backend.cc
+  ../utilities/rlmamlt//workload_config.cc
+  ../utilities/rlmamlt/preload_workload.cc)
+target_link_libraries(bayesian_priority_memory_allocation_example
+  ${ROCKSDB_LIB}
+  -L/usr/lib/x86_64-linux-gnu
+  -Wl,-rpath-link,/usr/lib/x86_64-linux-gnu
+  gflags)
+
+add_executable(rlmamlt_priority_example
+  rlmamlt_priority_example.cc
+  ../utilities/rlmamlt/rlmamlt_hook.cc
+  ../utilities/rlmamlt/rlmamlt_manager.cc
+  ../utilities/rlmamlt/rlmamlt_client.cc
+  ../utilities/rlmamlt/priority_backend.cc
+  ../utilities/rlmamlt//workload_config.cc
+  ../utilities/rlmamlt/preload_workload.cc)
+target_link_libraries(rlmamlt_priority_example
+  ${ROCKSDB_LIB}
+  -L/usr/lib/x86_64-linux-gnu
+  -Wl,-rpath-link,/usr/lib/x86_64-linux-gnu
+  gflags)
+
+add_executable(pr_lsm_p0_example
+  pr_lsm_p0_example.cc
+  ../utilities/rlmamlt/workload_config.cc
+  ../utilities/rlmamlt/preload_workload.cc)
+target_link_libraries(pr_lsm_p0_example
+  ${ROCKSDB_LIB}
+  -L/usr/lib/x86_64-linux-gnu
+  -Wl,-rpath-link,/usr/lib/x86_64-linux-gnu
+  gflags)
   
   
   

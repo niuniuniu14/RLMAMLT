@@ -260,8 +260,8 @@ Status RLMAMLTManager::UpdateMemoryAllocation(DB* db) {
       }
     }
     
-    // 设置固定的总内存预算为4GB
-    const size_t DB_WRITE_BUFFER_SIZE = 128ULL * 1024 * 1024; // 128MB总DB写缓冲区大小
+    // 设置固定的总内存预算为
+    const size_t DB_WRITE_BUFFER_SIZE = 32ULL * 1024 * 1024; // 总DB写缓冲区大小
     WriteManagerLog("固定总DB写缓冲区大小: " + std::to_string(DB_WRITE_BUFFER_SIZE));
     
     // 应用内存分配
@@ -290,16 +290,32 @@ Status RLMAMLTManager::UpdateMemoryAllocation(DB* db) {
             new_write_buffer_size = MAX_WRITE_BUFFER_SIZE;
           }
           
+          // Pre-flush 保护 (异步, 对标 bayesian_v2 的 ApplyAllocationToDB):
+          //   如果新阈值 < 当前 active memtable 大小, 发起 wait=false Flush 把它排进队列,
+          //   立即 SetOptions. 下次 Put 让 memtable 超新阈值时自然 switch 到新 memtable,
+          //   max_write_buffer_number=3 的 slot 冗余 + 后台 flush 并发消化, 避免主线程 stall.
+          uint64_t cur_mt_size = 0;
+          db->GetIntProperty(cf_handle, "rocksdb.cur-size-active-mem-table", &cur_mt_size);
+          if (cur_mt_size > new_write_buffer_size) {
+            FlushOptions fo;
+            fo.wait = false;
+            fo.allow_write_stall = true;
+            Status fs = db->Flush(fo, cf_handle);
+            if (!fs.ok()) {
+              WriteManagerLog("警告: 异步 pre-flush CF " + std::to_string(cf_id) + " 失败: " + fs.ToString());
+            }
+          }
+
           // 创建新选项
           std::unordered_map<std::string, std::string> new_options;
           new_options["write_buffer_size"] = std::to_string(new_write_buffer_size);
           // target_file_size_base 等于 write_buffer_size
           new_options["target_file_size_base"] = std::to_string(new_write_buffer_size);
-          // max_bytes_for_level_base 等于 4 * target_file_size_base
-          new_options["max_bytes_for_level_base"] = std::to_string(new_write_buffer_size * 4);
-          
+          // max_bytes_for_level_base 等于 8 * target_file_size_base
+          new_options["max_bytes_for_level_base"] = std::to_string(new_write_buffer_size * 8);
+
           // 设置新选项
-          std::string log_msg = "设置Column Family " + std::to_string(cf_id) + 
+          std::string log_msg = "设置Column Family " + std::to_string(cf_id) +
                                " 的write_buffer_size为 " + std::to_string(new_write_buffer_size) +
                                " (总内存比例: " + std::to_string(ratio) + ")";
           WriteManagerLog(log_msg);
@@ -332,7 +348,7 @@ Status RLMAMLTManager::ApplyAllocationsToDB(
     DB* db,
     const std::unordered_map<uint32_t, double>& allocations,
     bool log_apply_details) {
-  const size_t DB_WRITE_BUFFER_SIZE = 128ULL * 1024 * 1024;
+  const size_t DB_WRITE_BUFFER_SIZE = 32ULL * 1024 * 1024;
   const size_t MIN_WRITE_BUFFER_SIZE = 64 * 1024;
   const size_t MAX_WRITE_BUFFER_SIZE = DB_WRITE_BUFFER_SIZE;
   std::unordered_map<uint32_t, ColumnFamilyHandle*> handles_copy;
@@ -358,10 +374,26 @@ Status RLMAMLTManager::ApplyAllocationsToDB(
     size_t new_write_buffer_size = static_cast<size_t>(ratio * DB_WRITE_BUFFER_SIZE);
     if (new_write_buffer_size < MIN_WRITE_BUFFER_SIZE) new_write_buffer_size = MIN_WRITE_BUFFER_SIZE;
     if (new_write_buffer_size > MAX_WRITE_BUFFER_SIZE) new_write_buffer_size = MAX_WRITE_BUFFER_SIZE;
+
+    // Pre-flush 保护 (异步, 与上面 UpdateMemoryAllocation 一致):
+    //   新 wb < 当前 memtable 大小时发起 wait=false Flush, 避免下次 Put 立刻超阈 → stall
+    uint64_t cur_mt_size = 0;
+    db->GetIntProperty(cf_handle, "rocksdb.cur-size-active-mem-table", &cur_mt_size);
+    if (cur_mt_size > new_write_buffer_size) {
+      FlushOptions fo;
+      fo.wait = false;
+      fo.allow_write_stall = true;
+      Status fs = db->Flush(fo, cf_handle);
+      if (!fs.ok() && log_apply_details) {
+        WriteManagerLog("警告: ApplyAllocationsToDB 异步 pre-flush CF " +
+                        std::to_string(cf_id) + " 失败: " + fs.ToString());
+      }
+    }
+
     std::unordered_map<std::string, std::string> new_options;
     new_options["write_buffer_size"] = std::to_string(new_write_buffer_size);
     new_options["target_file_size_base"] = std::to_string(new_write_buffer_size);
-    new_options["max_bytes_for_level_base"] = std::to_string(new_write_buffer_size * 4);
+    new_options["max_bytes_for_level_base"] = std::to_string(new_write_buffer_size * 8);
     Status s = db->SetOptions(cf_handle, new_options);
     if (!s.ok()) {
       WriteManagerLog("ApplyAllocationsToDB: CF " + std::to_string(cf_id) + " SetOptions 失败");
@@ -395,7 +427,7 @@ void RLMAMLTManager::LogEmbeddedAllocationDetails(
   double total_ratio = 0.0;
   for (const auto& pair : allocations) total_ratio += pair.second;
   WriteManagerLog("原始分配比例总和: " + std::to_string(total_ratio));
-  const size_t DB_WRITE_BUFFER_SIZE = 128ULL * 1024 * 1024;
+  const size_t DB_WRITE_BUFFER_SIZE = 32ULL * 1024 * 1024;
   WriteManagerLog("固定总DB写缓冲区大小: " + std::to_string(DB_WRITE_BUFFER_SIZE));
 }
 

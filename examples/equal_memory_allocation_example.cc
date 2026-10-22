@@ -19,11 +19,12 @@
 #include "rocksdb/db.h"
 #include "rocksdb/options.h"
 #include "utilities/rlmamlt/workload_config.h"
+#include "utilities/rlmamlt/preload_workload.h"
 
 // 均匀内存分配方案：所有LSM树平分可用写内存
 class EqualMemoryAllocation {
 private:
-  static constexpr size_t DB_WRITE_BUFFER_SIZE = 128ULL * 1024 * 1024; // 128MB总DB写缓冲区大小
+  static constexpr size_t DB_WRITE_BUFFER_SIZE = 16ULL * 1024 * 1024; // 16MB总DB写缓冲区大小
   std::vector<rocksdb::ColumnFamilyOptions> cf_options_;
   int num_column_families_;
   size_t write_buffer_size_per_cf_;
@@ -51,8 +52,8 @@ public:
       // 设置其他相关参数
       // target_file_size_base 等于 write_buffer_size
       cf_opt.target_file_size_base = write_buffer_size_per_cf_;
-      // max_bytes_for_level_base 等于 4 * target_file_size_base
-      cf_opt.max_bytes_for_level_base = write_buffer_size_per_cf_ * 4;
+      // max_bytes_for_level_base 等于 8 * target_file_size_base
+      cf_opt.max_bytes_for_level_base = write_buffer_size_per_cf_ * 8;
       cf_opt.level0_file_num_compaction_trigger = 4;
       cf_opt.level0_slowdown_writes_trigger = 20;
       cf_opt.level0_stop_writes_trigger = 36;
@@ -60,6 +61,7 @@ public:
       // 压缩选项
       cf_opt.compression = rocksdb::kNoCompression;  // 使用无压缩避免依赖问题
       cf_opt.compaction_style = rocksdb::kCompactionStyleLevel;
+      cf_opt.level_compaction_dynamic_level_bytes = false;
       
       cf_options_.push_back(cf_opt);
     }
@@ -97,10 +99,16 @@ public:
 class WorkloadGenerator {
 private:
   int num_trees_;
+  static constexpr size_t MAX_KEYS_PER_CF = 1000000;
   std::vector<std::vector<std::string>> keys_per_cf_;
   std::mt19937 rng_;
   
 public:
+public:
+  std::vector<std::vector<std::string>>& MutableKeysPerCf() { return keys_per_cf_; }
+  std::mt19937& MutableRng() { return rng_; }
+  static constexpr size_t GetMaxKeysPerCf() { return MAX_KEYS_PER_CF; }
+
   WorkloadGenerator(int num_trees) : num_trees_(num_trees), rng_(std::random_device{}()) {
     keys_per_cf_.resize(num_trees);
   }
@@ -131,11 +139,11 @@ public:
       }
     }
     
-    rocksdb::ColumnFamilyHandle* cf_handle = (cf_idx == 0) ? db->DefaultColumnFamily() : handles[cf_idx - 1];
-    
+    rocksdb::ColumnFamilyHandle* cf_handle = handles[cf_idx];
+
     // 决定操作类型
     bool is_update = (dist(rng_) < update_ratio) && !keys_per_cf_[cf_idx].empty();
-    
+
     std::string key, value;
     if (is_update) {
       // UPDATE操作
@@ -143,13 +151,21 @@ public:
       key = keys_per_cf_[cf_idx][key_dist(rng_)];
     } else {
       // INSERT操作
-      key = "tree_" + std::to_string(cf_idx) + ":key:" + std::to_string(rng_() % 1000000000);
-      keys_per_cf_[cf_idx].push_back(key);
+      std::string base = "tree_" + std::to_string(cf_idx) + ":key:" + std::to_string(rng_() % 1000000000);
+      if (base.size() < 128) base.resize(128, '0');
+      else if (base.size() > 128) base.resize(128);
+      key = base;
+      if (keys_per_cf_[cf_idx].size() < MAX_KEYS_PER_CF) {
+        keys_per_cf_[cf_idx].push_back(key);
+      } else {
+        std::uniform_int_distribution<size_t> replace_dist(0, MAX_KEYS_PER_CF - 1);
+        keys_per_cf_[cf_idx][replace_dist(rng_)] = key;
+      }
     }
-    
+
     // 生成value
-    value.resize(100);
-    for (int i = 0; i < 100; ++i) {
+    value.resize(896);
+    for (int i = 0; i < 896; ++i) {
       value[i] = 'a' + (rng_() % 26);
     }
     
@@ -163,6 +179,9 @@ int main(int argc, char* argv[]) {
   int64_t total_ops = 1000000;
   int64_t task_size = 50000;
   int num_trees = 10;
+  int64_t preload_ops = 10000000;
+  std::string preload_dist = "uniform";
+  double zipfian_alpha = 0.99;
 
   for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
@@ -172,6 +191,12 @@ int main(int argc, char* argv[]) {
       task_size = std::stoll(argv[++i]);
     } else if (arg == "--num_trees" && i + 1 < argc) {
       num_trees = std::stoi(argv[++i]);
+    } else if (arg == "--preload_ops" && i + 1 < argc) {
+      preload_ops = std::stoll(argv[++i]);
+    } else if (arg == "--preload_dist" && i + 1 < argc) {
+      preload_dist = argv[++i];
+    } else if (arg == "--zipfian_alpha" && i + 1 < argc) {
+      zipfian_alpha = std::stod(argv[++i]);
     }
   }
   
@@ -190,9 +215,10 @@ int main(int argc, char* argv[]) {
   rocksdb::Options options;
   options.create_if_missing = true;
   options.create_missing_column_families = true;
+  //options.level_compaction_dynamic_level_bytes = false;
   
   // 设置数据库级别选项
-  options.max_background_jobs = 4;
+  options.max_background_jobs = 8;
   options.max_subcompactions = 2;
   options.use_direct_reads = true;
   options.use_direct_io_for_flush_and_compaction = true;
@@ -245,6 +271,10 @@ int main(int argc, char* argv[]) {
   }
   
   std::cout << "工作负载配置: " << num_trees << "棵树, " << workload_config.num_stages << "个阶段" << std::endl;
+
+  // 各阶段累计统计（用于输出每个阶段的平均吞吐量）
+  std::vector<double> stage_total_ops(workload_config.num_stages, 0.0);
+  std::vector<double> stage_total_time_s(workload_config.num_stages, 0.0);
   
   // 创建性能指标输出文件
   std::string output_dir = "performance_logs";
@@ -278,7 +308,24 @@ int main(int argc, char* argv[]) {
     metrics_out << "# ========================================" << std::endl;
     metrics_out << std::fixed << std::setprecision(2);
   }
-  
+
+  {
+    ROCKSDB_NAMESPACE::PreloadConfig preload_cfg;
+    preload_cfg.preload_ops = preload_ops;
+    preload_cfg.dist = ROCKSDB_NAMESPACE::ParsePreloadDistribution(preload_dist);
+    preload_cfg.zipfian_alpha = zipfian_alpha;
+    preload_cfg.max_keys_per_cf = WorkloadGenerator::GetMaxKeysPerCf();
+    auto preload_status = ROCKSDB_NAMESPACE::PreloadDatabase(
+        db, handles, num_trees, preload_cfg,
+        workload_gen.MutableKeysPerCf(),
+        workload_gen.MutableRng(),
+        &metrics_out);
+    if (!preload_status.ok()) {
+      std::cerr << "Preload 失败: " << preload_status.ToString() << std::endl;
+      return 1;
+    }
+  }
+
   // 执行测试
   auto start_time = std::chrono::high_resolution_clock::now();
   int64_t ops_completed = 0;
@@ -358,6 +405,11 @@ int main(int argc, char* argv[]) {
     auto task_duration = std::chrono::duration_cast<std::chrono::milliseconds>(
         task_end_time - task_start_time).count() / 1000.0;
     double task_throughput = task_ops / task_duration;
+    // 累加到当前阶段桶（用于阶段平均吞吐量）
+    if (workload_stage >= 0 && workload_stage < static_cast<int>(stage_total_ops.size())) {
+      stage_total_ops[workload_stage] += static_cast<double>(task_ops);
+      stage_total_time_s[workload_stage] += task_duration;
+    }
     // 计算平均延迟（微秒），保留更高精度
     double task_latency_us = (measured_ops > 0) ? (total_latency / measured_ops) : 0.0;
     double task_latency_ms = task_latency_us / 1000.0;
@@ -446,6 +498,16 @@ int main(int argc, char* argv[]) {
   std::cout << "总耗时: " << total_duration << " 秒" << std::endl;
   std::cout << "平均吞吐量: " << (total_ops / total_duration) << " ops/s" << std::endl;
   std::cout << "内存分配方案: 均匀内存分配" << std::endl;
+
+  // 输出每个阶段的平均吞吐量（时间加权）
+  std::cout << "=== 各阶段平均吞吐量 ===" << std::endl;
+  for (int stage_idx = 0; stage_idx < workload_config.num_stages; ++stage_idx) {
+    double avg = (stage_total_time_s[stage_idx] > 0.0)
+                     ? (stage_total_ops[stage_idx] / stage_total_time_s[stage_idx])
+                     : 0.0;
+    std::cout << "Stage " << (stage_idx + 1) << ": " << avg << " ops/s | "
+              << workload_config.stages[stage_idx].description << std::endl;
+  }
   
   // 输出最终内存分配统计
   std::vector<double> final_memory_allocation = memory_allocator.GetMemoryAllocationMB();
@@ -460,6 +522,14 @@ int main(int argc, char* argv[]) {
     metrics_out << "# 最终统计" << std::endl;
     metrics_out << "# 总耗时: " << total_duration << " 秒" << std::endl;
     metrics_out << "# 平均吞吐量: " << (total_ops / total_duration) << " ops/s" << std::endl;
+    metrics_out << "# === 各阶段平均吞吐量 ===" << std::endl;
+    for (int stage_idx = 0; stage_idx < workload_config.num_stages; ++stage_idx) {
+      double avg = (stage_total_time_s[stage_idx] > 0.0)
+                       ? (stage_total_ops[stage_idx] / stage_total_time_s[stage_idx])
+                       : 0.0;
+      metrics_out << "# Stage " << (stage_idx + 1) << ": " << avg << " ops/s | "
+                  << workload_config.stages[stage_idx].description << std::endl;
+    }
     metrics_out.close();
     std::cout << "性能指标已保存到: " << metrics_file << std::endl;
   }

@@ -19,6 +19,7 @@
 #include "rocksdb/options.h"
 #include "rocksdb/rlmamlt.h"
 #include "utilities/rlmamlt/workload_config.h"
+#include "utilities/rlmamlt/preload_workload.h"
 
 // 这个文件声明为ROCKSDB_NAMESPACE命名空间外的函数，在utilities/rlmamlt/rlmamlt_hook.cc中实现
 namespace ROCKSDB_NAMESPACE {
@@ -37,10 +38,13 @@ int main(int argc, char** argv) {
   int num_trees = 5;
   int64_t total_ops = 10000000;
   int64_t task_size = 50000;
-  
+  int64_t preload_ops = 10000000;
+  std::string preload_dist = "uniform";
+  double zipfian_alpha = 0.99;
+
   for (int i = 1; i < argc; ++i) {
     std::string arg = argv[i];
-    
+
     if (arg == "--db_path" && i + 1 < argc) {
       db_path = argv[++i];
     } else if (arg == "--server_ip" && i + 1 < argc) {
@@ -53,6 +57,12 @@ int main(int argc, char** argv) {
       total_ops = std::stoll(argv[++i]);
     } else if (arg == "--task_size" && i + 1 < argc) {
       task_size = std::stoll(argv[++i]);
+    } else if (arg == "--preload_ops" && i + 1 < argc) {
+      preload_ops = std::stoll(argv[++i]);
+    } else if (arg == "--preload_dist" && i + 1 < argc) {
+      preload_dist = argv[++i];
+    } else if (arg == "--zipfian_alpha" && i + 1 < argc) {
+      zipfian_alpha = std::stod(argv[++i]);
     }
   }
   
@@ -70,6 +80,9 @@ int main(int argc, char** argv) {
   }
   
   std::cout << "工作负载配置: " << num_trees << "棵树, " << workload_config.num_stages << "个阶段" << std::endl;
+
+  std::vector<double> stage_total_ops(workload_config.num_stages, 0.0);
+  std::vector<double> stage_total_time_s(workload_config.num_stages, 0.0);
   if (!WorkloadConfigGenerator::IsSupported(num_trees)) {
     std::cout << "警告: " << num_trees << "棵树不在预定义配置中，将使用默认均匀分布" << std::endl;
   }
@@ -78,26 +91,28 @@ int main(int argc, char** argv) {
   Options options;
   options.create_if_missing = true;
   options.create_missing_column_families = true;
-  options.max_background_jobs = 4;
+  options.max_background_jobs = 8;
   options.max_subcompactions = 2;
   options.use_direct_reads = true;
   options.use_direct_io_for_flush_and_compaction = true;
+  //options.level_compaction_dynamic_level_bytes = false;
   //options.max_open_files = 100000;  // 限制最大打开文件数，避免"Too many open files"错误（支持40亿操作数）
 
   // 设置列族选项
-  static constexpr size_t DB_WRITE_BUFFER_SIZE = 128ULL * 1024 * 1024; // 128MB
+  static constexpr size_t DB_WRITE_BUFFER_SIZE = 32ULL * 1024 * 1024; // 16MB
   size_t write_buffer_size_per_cf = DB_WRITE_BUFFER_SIZE / num_trees;
   ColumnFamilyOptions cf_options;
   cf_options.write_buffer_size = write_buffer_size_per_cf;
   cf_options.max_write_buffer_number = 3;
   cf_options.min_write_buffer_number_to_merge = 1;
   cf_options.target_file_size_base = write_buffer_size_per_cf;
-  cf_options.max_bytes_for_level_base = write_buffer_size_per_cf * 4;
+  cf_options.max_bytes_for_level_base = write_buffer_size_per_cf * 8;
   cf_options.level0_file_num_compaction_trigger = 4;
   cf_options.level0_slowdown_writes_trigger = 20;
   cf_options.level0_stop_writes_trigger = 36;
   cf_options.compression = rocksdb::kNoCompression;
   cf_options.compaction_style = rocksdb::kCompactionStyleLevel;
+  cf_options.level_compaction_dynamic_level_bytes = false;
   
   // 创建列族描述符
   std::vector<ColumnFamilyDescriptor> column_families;
@@ -201,7 +216,8 @@ int main(int argc, char** argv) {
     {0.5, 0.5}   // 阶段9: 50% insert, 50% update
   };
   
-  // 用于记录每个CF的key
+  // 用于记录每个CF的key（限制上限避免内存无限增长）
+  static constexpr size_t MAX_KEYS_PER_CF = 1000000;
   std::vector<std::vector<std::string>> keys_per_cf(num_trees);
 
   // 随机数生成器
@@ -357,7 +373,21 @@ int main(int argc, char** argv) {
     metrics_out << "# ========================================" << std::endl;
     metrics_out << std::fixed << std::setprecision(2);
   }
-  
+
+  {
+    ROCKSDB_NAMESPACE::PreloadConfig preload_cfg;
+    preload_cfg.preload_ops = preload_ops;
+    preload_cfg.dist = ROCKSDB_NAMESPACE::ParsePreloadDistribution(preload_dist);
+    preload_cfg.zipfian_alpha = zipfian_alpha;
+    preload_cfg.max_keys_per_cf = MAX_KEYS_PER_CF;
+    auto preload_status = ROCKSDB_NAMESPACE::PreloadDatabase(
+        db, handles, num_trees, preload_cfg, keys_per_cf, rng, &metrics_out);
+    if (!preload_status.ok()) {
+      std::cerr << "Preload 失败: " << preload_status.ToString() << std::endl;
+      return 1;
+    }
+  }
+
   std::cout << "开始生成工作负载..." << std::endl;
   std::cout << "性能指标将保存到: " << metrics_file << std::endl;
   
@@ -416,7 +446,7 @@ int main(int argc, char** argv) {
         }
       }
 
-      ColumnFamilyHandle* cf_handle = (cf_idx == 0) ? db->DefaultColumnFamily() : handles[cf_idx - 1];
+      ColumnFamilyHandle* cf_handle = handles[cf_idx];
 
       // 决定操作类型
       bool is_update = uniform_dist(rng) < update_ratio && !keys_per_cf[cf_idx].empty();
@@ -428,13 +458,22 @@ int main(int argc, char** argv) {
         key = keys_per_cf[cf_idx][key_dist(rng)];
       } else {
         // INSERT操作
-        key = "tree_" + std::to_string(cf_idx) + ":key:" + std::to_string(rng() % 1000000000);
-        keys_per_cf[cf_idx].push_back(key);
+        std::string base = "tree_" + std::to_string(cf_idx) + ":key:" + std::to_string(rng() % 1000000000);
+        if (base.size() < 128) base.resize(128, '0');
+        else if (base.size() > 128) base.resize(128);
+        key = base;
+        if (keys_per_cf[cf_idx].size() < MAX_KEYS_PER_CF) {
+          keys_per_cf[cf_idx].push_back(key);
+        } else {
+          // 随机替换一个旧key，保持池大小不变
+          std::uniform_int_distribution<size_t> replace_dist(0, MAX_KEYS_PER_CF - 1);
+          keys_per_cf[cf_idx][replace_dist(rng)] = key;
+        }
       }
 
       // 生成value
-      std::string value(100, 'v');
-      for (int l = 0; l < 100; ++l) {
+      std::string value(896, 'v');
+      for (int l = 0; l < 896; ++l) {
         value[l] = 'a' + (rng() % 26);
       }
 
@@ -480,6 +519,15 @@ int main(int argc, char** argv) {
     auto task_duration = std::chrono::duration_cast<std::chrono::milliseconds>(
         task_end_time - task_start_time).count() / 1000.0;
     double task_throughput = task_ops / task_duration;
+    {
+      double progress_for_stage =
+          static_cast<double>(ops_completed) / static_cast<double>(total_ops);
+      int cur_stage = workload_config.GetCurrentStage(progress_for_stage);
+      if (cur_stage >= 0 && cur_stage < static_cast<int>(stage_total_ops.size())) {
+        stage_total_ops[cur_stage] += static_cast<double>(task_ops);
+        stage_total_time_s[cur_stage] += task_duration;
+      }
+    }
     
     // 计算真实的平均操作延迟（基于采样测量），保留更高精度
     double task_latency_us = (measured_ops > 0) ? (total_latency / measured_ops) : 0.0;
@@ -588,6 +636,15 @@ int main(int argc, char** argv) {
   std::cout << "总操作数: " << ops_completed << std::endl;
   std::cout << "总时间: " << total_duration << " 秒" << std::endl;
   std::cout << "总吞吐量: " << total_throughput << " ops/s" << std::endl;
+
+  std::cout << "=== 各阶段平均吞吐量 ===" << std::endl;
+  for (int stage_idx = 0; stage_idx < workload_config.num_stages; ++stage_idx) {
+    double avg = (stage_total_time_s[stage_idx] > 0.0)
+                     ? (stage_total_ops[stage_idx] / stage_total_time_s[stage_idx])
+                     : 0.0;
+    std::cout << "Stage " << (stage_idx + 1) << ": " << avg << " ops/s | "
+              << workload_config.stages[stage_idx].description << std::endl;
+  }
   
   // 嵌入模式：停止后台分配线程并等待队列中的任务处理完毕
   if (manager && use_embedded_with_background_worker) {
@@ -600,6 +657,14 @@ int main(int argc, char** argv) {
     metrics_out << "# 最终统计" << std::endl;
     metrics_out << "# 总耗时: " << total_duration << " 秒" << std::endl;
     metrics_out << "# 平均吞吐量: " << total_throughput << " ops/s" << std::endl;
+    metrics_out << "# === 各阶段平均吞吐量 ===" << std::endl;
+    for (int stage_idx = 0; stage_idx < workload_config.num_stages; ++stage_idx) {
+      double avg = (stage_total_time_s[stage_idx] > 0.0)
+                       ? (stage_total_ops[stage_idx] / stage_total_time_s[stage_idx])
+                       : 0.0;
+      metrics_out << "# Stage " << (stage_idx + 1) << ": " << avg << " ops/s | "
+                  << workload_config.stages[stage_idx].description << std::endl;
+    }
     metrics_out.close();
     std::cout << "性能指标已保存到: " << metrics_file << std::endl;
   }

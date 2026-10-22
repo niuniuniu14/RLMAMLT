@@ -30,7 +30,13 @@ except ImportError:
     print("警告: DDPG模型不可用，使用简单策略", file=sys.stderr)
 
 # 配置常量
-BASE_DIR = os.path.expanduser("~/.rlmamlt_embedded")
+# BASE_DIR 支持环境变量覆盖：RLMAMLT_EMBEDDED_BASE_DIR 设了就用它，
+# 否则回退默认 ~/.rlmamlt_embedded。用于隔离 rlmamlt_priority_example
+# 与纯 rlmamlt_example 的 model/replay_buffer/state 目录。
+BASE_DIR = os.environ.get(
+    "RLMAMLT_EMBEDDED_BASE_DIR",
+    os.path.expanduser("~/.rlmamlt_embedded"),
+)
 MODEL_DIR = os.path.join(BASE_DIR, "model")
 REPLAY_BUFFER_DIR = os.path.join(BASE_DIR, "replay_buffer")
 STATE_DIR = os.path.join(BASE_DIR, "state")
